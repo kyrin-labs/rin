@@ -1,0 +1,16 @@
+namespace rin.tui
+
+test "draw resyncs width from the view and rewraps the transcript" {
+    let s = rin.session.Session.of("/tmp", "t")
+    let a = rin.agent.Agent.new("/work", "/home/u", "m", "k", s, 3, 100)
+    let app = rin.tui.App.new(a, "/tmp/req.json")
+    app.push_entry("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty")
+    let ta = tui.TestApp.new<Msg>(40, 10)
+    ta.draw { mut v => draw(mut app, mut v) }
+    assert app.width == 32
+    assert app.height == 10
+    assert app.transcript.len() > 1
+    for l in app.transcript {
+        assert l.len() <= 32
+    }
+}

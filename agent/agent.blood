@@ -275,7 +275,7 @@ pub fn Agent.run_turn(mut a: Agent, mut out: Vec<str>, echo: bool) -> u8 needs {
         let body = a.next_body(mut out)
         let prov = rin.provider.Provider.new(a.provider.api_key.clone(), a.provider.session_id.clone())
         let tmp = rin.provider.tmp_path()
-        let oc = prov.stream(body, tmp, { text => if echo { try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => {} } } })
+        let oc = prov.stream(body, tmp, "", { text => if echo { try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => {} } } })
         if !oc.ok {
             out.push(move "error: ${oc.error}")
             return 1

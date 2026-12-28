@@ -112,7 +112,7 @@ fn append_bytes(mut dst: std.bytes.Bytes, src: std.bytes.Bytes) {
 
 /// Streaming POST: calls `on_delta` with each content delta as it arrives, assembles the
 /// assistant message (content + tool_calls) and returns provider usage numbers.
-pub fn Provider.stream(p: Provider, body: str, tmp: str, on_delta: str -> ()) -> StreamOutcome needs { std.sys.Fs, std.sys.Process } {
+pub fn Provider.stream(p: Provider, body: str, tmp: str, stop_path: str, on_delta: str -> ()) -> StreamOutcome needs { std.sys.Fs, std.sys.Process } {
 
     try { std.sys.write_text(tmp, body)? } catch { std.sys.IoError { .. } => {
         return failed("cannot write request to $tmp")
@@ -137,7 +137,15 @@ pub fn Provider.stream(p: Provider, body: str, tmp: str, on_delta: str -> ()) ->
     let acc = rin.stream.Accum.new()
     let line = std.bytes.Bytes.new()
     let raw_other = std.bytes.Bytes.new()
+    let aborted = false
     loop {
+        if !stop_path.is_empty() {
+            let stop = try { std.sys.Fs.exists(stop_path)? } catch { std.sys.IoError { .. } => false }
+            if stop {
+                aborted = true
+                break
+            }
+        }
         let chunk = std.bytes.Bytes.new()
         let n = try { child.read_stdout_some(mut chunk)? } catch { std.sys.IoError { .. } => 0 }
         if n == 0 {
@@ -155,6 +163,11 @@ pub fn Provider.stream(p: Provider, body: str, tmp: str, on_delta: str -> ()) ->
             }
             i += 1
         }
+    }
+    if aborted {
+        child.abort()
+        try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => {} }
+        return failed("cancelled")
     }
     if line.len() > 0 {
         consume_line(line.to_str() ?? "", mut acc, mut raw_other, on_delta)

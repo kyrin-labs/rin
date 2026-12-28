@@ -216,6 +216,17 @@ fn handle_done(mut s: App, raw: str, error: str, prompt_tokens: u64) needs { std
 }
 
 fn draw(mut s: App, mut v: tui.View<Msg>) {
+    let cw = v.width().to_u64()
+    let ch = v.height().to_u64()
+    if cw != s.width + 8 || ch != s.height {
+        s.height = ch
+        if cw > 12 {
+            s.width = cw - 8
+        } else {
+            s.width = 60
+        }
+        s.rebuild()
+    }
     let slines = if s.stream_buf.is_empty() {
         Vec.new<str>()
     } else {
@@ -223,7 +234,7 @@ fn draw(mut s: App, mut v: tui.View<Msg>) {
     }
     let tlen = s.transcript.len()
     let total = tlen + slines.len()
-    let view_h: u64 = if s.height > 12 { s.height - 9 } else { 4 }
+    let view_h: u64 = if s.height > 9 { s.height - 6 } else { 3 }
     let max_scroll = if total > view_h { total - view_h } else { 0 }
     let off = if s.scroll > max_scroll { max_scroll } else { s.scroll }
     let end = total - off
@@ -316,6 +327,7 @@ fn on_event(mut s: App, ev: terminal.Event, bytes: [u8]) -> tui.Action needs { s
                 }
                 return .Redraw
             } else if act is .Changed {
+                s.input.sync_scroll((s.width + 6).to_u16(), 1)
                 return .Redraw
             } else if act is .Cancel {
                 s.input.clear()
@@ -336,13 +348,15 @@ fn worker(move sink: std.sync.Sink<Msg>, waker: terminal.Waker, req_path: str, s
         let body = rin.util.read_opt(req_path)
         if !body.is_empty() && body.ends_with("}") {
             try { std.sys.Fs.remove(req_path)? } catch { std.sys.IoError { .. } => {} }
-            let oc = prov.stream(body, tmp_path, { text => {
+            let oc = prov.stream(body, tmp_path, stop_path, { text => {
                 let _ = sink.try_send(Msg.Delta { text: text.clone() })
                 let _ = waker.wake()
             } })
-            let dmsg = Msg.Done { raw: oc.raw_msg.clone(), error: oc.error.clone(), prompt_tokens: oc.prompt_tokens }
-            let _ = sink.try_send(dmsg)
-            let _ = waker.wake()
+            if oc.error != "cancelled" {
+                let dmsg = Msg.Done { raw: oc.raw_msg.clone(), error: oc.error.clone(), prompt_tokens: oc.prompt_tokens }
+                let _ = sink.try_send(dmsg)
+                let _ = waker.wake()
+            }
         } else {
             let dur = std.time.Duration { ns: 25_000_000 }
             try { std.tasks.sleep(dur)? } catch { std.tasks.Cancelled { .. } => {} }
@@ -389,6 +403,7 @@ pub fn run(mut agent: rin.agent.Agent) -> u8 needs { std.sys.Host, std.os.Libc, 
         )
         try { std.sys.write_text(stop_path, "1")? } catch { std.sys.IoError { .. } => {} }
         task.join_ok()
+        let _ = try { std.sys.Fs.remove(stop_path)? } catch { std.sys.IoError { .. } => {} }
         st
     }
     if status == 0 { 0 } else { 1 }
