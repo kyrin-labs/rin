@@ -1,0 +1,91 @@
+namespace rin.skills
+
+test "parse_skill reads name and description" {
+    let txt = "---\nname: pdf-tools\ndescription: Work with PDF files\n---\n# Body"
+    let sk = rin.skills.parse_skill(txt, "fallback", "/r/.agents/skills/pdf-tools/SKILL.md", "/r/.agents/skills/pdf-tools", "/r/.agents/skills", "project")
+    if sk is .Some(s) {
+        assert s.name == "pdf-tools"
+        assert s.description == "Work with PDF files"
+        assert s.path == "/r/.agents/skills/pdf-tools/SKILL.md"
+        assert !s.disable_model
+    } else {
+        assert false
+    }
+}
+
+test "parse_skill falls back to folder name and strips quotes" {
+    let txt = "---\ndescription: \"Quoted description\"\n---\nbody"
+    let sk = rin.skills.parse_skill(txt, "my-skill", "/r/SKILL.md", "/r", "/r", "project")
+    if sk is .Some(s) {
+        assert s.name == "my-skill"
+        assert s.description == "Quoted description"
+    } else {
+        assert false
+    }
+}
+
+test "parse_skill skips skills without description" {
+    let txt = "---\nname: x\n---\nbody"
+    let sk = rin.skills.parse_skill(txt, "x", "/r/SKILL.md", "/r", "/r", "project")
+    if sk is .None {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "parse_skill folds multiline descriptions" {
+    let txt = "---\nname: folded\ndescription: >\n  line one\n  line two\ndisable-model-invocation: true\n---\nbody"
+    let sk = rin.skills.parse_skill(txt, "x", "/r/SKILL.md", "/r", "/r", "project")
+    if sk is .Some(s) {
+        assert s.description == "line one line two"
+        assert s.disable_model
+    } else {
+        assert false
+    }
+}
+
+test "prompt_section lists only model-invocable skills" {
+    let a = rin.skills.Skill { name: "doc", description: "Write docs", path: "/r/doc/SKILL.md", dir: "/r/doc", origin: "/r", source: "project", disable_model: false }
+    let b = rin.skills.Skill { name: "manual", description: "Manual only", path: "/r/m/SKILL.md", dir: "/r/m", origin: "/r", source: "project", disable_model: true }
+    let list = Vec.new<rin.skills.Skill>()
+    list.push(move a)
+    list.push(move b)
+    let sec = rin.skills.prompt_section(list)
+    assert sec.contains("<name>doc</name>")
+    assert sec.contains("/r/doc/SKILL.md")
+    assert !sec.contains("<name>manual</name>")
+}
+
+test "discover scans project and user roots with precedence" {
+    provide { std.sys.MemFs } {
+        let repo = "/repo"
+        let home = "/home/u"
+        std.sys.Fs.make_dir_all("/repo/.agents/skills/pdf-tools")?
+        std.sys.write_text("/repo/.agents/skills/pdf-tools/SKILL.md", "---\nname: pdf-tools\ndescription: PDFs\n---\nbody")?
+        std.sys.Fs.make_dir_all("/repo/.claude/skills/review")?
+        std.sys.write_text("/repo/.claude/skills/review/SKILL.md", "---\ndescription: Review code\n---\nbody")?
+        std.sys.Fs.make_dir_all("/repo/.rin/skills")?
+        std.sys.write_text("/repo/.rin/skills/notes.md", "---\ndescription: Loose skill\n---\nbody")?
+        std.sys.Fs.make_dir_all("/home/u/.agents/skills/pdf-tools")?
+        std.sys.write_text("/home/u/.agents/skills/pdf-tools/SKILL.md", "---\nname: pdf-tools\ndescription: USER PDFs\n---\nbody")?
+        std.sys.Fs.make_dir_all("/home/u/.pi/agent/skills/pi-skill")?
+        std.sys.write_text("/home/u/.pi/agent/skills/pi-skill/SKILL.md", "---\ndescription: From pi\n---\nbody")?
+        let list = rin.skills.discover(repo, home)
+        assert list.len() == 4
+        if list.get_cloned(0) is .Some(s0) {
+            assert s0.name == "pdf-tools"
+            assert s0.description == "PDFs"
+        }
+        if list.get_cloned(1) is .Some(s1) {
+            assert s1.name == "notes"
+        }
+        if list.get_cloned(2) is .Some(s2) {
+            assert s2.name == "review"
+        }
+        if list.get_cloned(3) is .Some(s3) {
+            assert s3.name == "pi-skill"
+            assert s3.source == "user"
+        }
+    }
+}

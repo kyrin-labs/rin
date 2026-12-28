@@ -3,8 +3,8 @@
 A coding agent CLI written in [Blood](https://blood-lang.org) — one binary, a full-screen TUI
 (like Claude Code / pi) with **token streaming**, five tools (`bash`, `read`, `write`, `edit`,
 `memory`), **no permission gates**, and a single provider: **OpenCode Go**. Sessions persist to
-disk, project memory is loaded automatically, and long conversations are compacted using a
-calibrated tokenizer.
+disk, project memory is loaded automatically, repo skills (Agent Skills `SKILL.md`) are
+auto-detected, and long conversations are compacted using a calibrated tokenizer.
 
 ## Provider (copied from AtlasR)
 
@@ -44,6 +44,7 @@ rin "list the files in this repo"      # one-shot; streams to stdout and saves t
 rin -c                                 # resume the most recent session (TUI)
 rin --session s-...                    # resume a specific session
 rin sessions                           # list saved sessions
+rin skills                             # list detected skills
 rin --model kimi-k3.1-pro
 rin --cwd ~/some/repo
 rin --compact-at 8000                  # lower the compaction threshold (tokens)
@@ -65,6 +66,21 @@ Commands: `/help`, `/exit`, `/quit`, `/model <id>`, `/compact`, `/sessions`, `/n
 - `rin -c` / `rin --session <id>` resume; the TUI shows `resumed session … (N messages)`.
 - `./RIN.md` and `~/.rin/RIN.md` are loaded into the system prompt; `memory` tool or `/note`
   append notes; `/memory` prints them.
+
+### Skills (Agent Skills / SKILL.md)
+
+- Auto-detects skills so the repo's own workflows are followed:
+  - project: `.agents/skills/`, `.rin/skills/`, `.claude/skills/`, `.pi/skills/` in the working
+    directory and parent folders (monorepo friendly; skip hidden folders and `node_modules`)
+  - user: `~/.agents/skills/`, `~/.rin/skills/`, `~/.claude/skills/`, `~/.pi/skills/`, `~/.pi/agent/skills/`
+- A skill is a folder with `SKILL.md` (YAML frontmatter `name`, `description`; optional
+  `disable-model-invocation: true`) plus optional `scripts/`, `references/`, `assets/`; a loose
+  `.md` with a description at the root of a skills folder also works. Description is required.
+- Project skills override user skills; the first skill with a given name wins.
+- Progressive disclosure: the system prompt only advertises `<name>/<description>/<location>`; the
+  model reads `SKILL.md` with the `read` tool when a task matches, and resolves bundled files
+  relative to the skill directory.
+- `rin skills` and the `/skills` command in the TUI / plain REPL list what was detected.
 
 ### Streaming
 
@@ -102,18 +118,19 @@ tui/app.blood                    rin.tui — App state, draw/update/on_event, SS
 agent/agent.blood                rin.agent — Agent: loop, system prompt, compaction
 provider/provider.blood          rin.provider — Provider: curl SSE stream, models, non-stream post
 stream/accum.blood               rin.stream — SSE Accum: deltas + tool_call fragments + usage
+skills/skills.blood              rin.skills — Agent Skills discovery, frontmatter parsing, prompt section
 tokenizer/tokenizer.blood        rin.tokenizer — Tokenizer: heuristic count + calibration
 tools/tools.blood                rin.tools — Tools: specs + run for the five tools
 session/session.blood            rin.session — Session: JSONL save/load/list/mark-last
 memory/memory.blood              rin.memory — Memory: RIN.md load/append
 util/util.blood                  rin.util — JSON/path/text helpers, wrapping, constants
-*/`*_tests.blood`                unit tests (util, memory, tools, stream, tokenizer, agent, tui)
+*/`*_tests.blood`                unit tests (util, memory, tools, stream, tokenizer, skills, agent, tui)
 ```
 
 ## Tests
 
 ```bash
-blood test          # 21 tests (needs Clang for the TUI TestApp test)
+blood test          # 27 tests (needs Clang for the TUI TestApp test)
 blood test --engine vm   # pure tests only (no TUI/host)
 ```
 

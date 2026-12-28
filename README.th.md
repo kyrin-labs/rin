@@ -3,7 +3,7 @@
 coding agent แบบ CLI ที่เขียนด้วยภาษา [Blood](https://blood-lang.org) — binary เดียว, TUI เต็มจอ
 (แบบ Claude Code / pi) ที่ **stream token ได้**, 5 tools (`bash`, `read`, `write`, `edit`, `memory`),
 **ไม่มี permission gate**, provider เดียว: **OpenCode Go** · session เก็บลงดิสก์, memory ของโปรเจกต์โหลดอัตโนมัติ
-และบทสนทนายาวถูก compact ด้วย tokenizer ที่คาลิเบรตจาก usage จริง
+บทสนทนายาวถูก compact ด้วย tokenizer ที่คาลิเบรตจาก usage จริง และ auto-detect skills (`SKILL.md`) ใน repo
 
 ## Provider (คัดจาก AtlasR)
 
@@ -38,6 +38,7 @@ rin "list the files in this repo"      # one-shot (stream ออก stdout + บ
 rin -c                                 # เล่น session ล่าสุดต่อ (TUI)
 rin --session s-...                    # เล่น session ที่ระบุ
 rin sessions                           # ดู session ทั้งหมด
+rin skills                             # ดู skills ที่เจอ
 rin --model kimi-k3.1-pro
 rin --cwd ~/some/repo
 rin --compact-at 8000                  # ลดเกณฑ์ compaction (token)
@@ -57,6 +58,16 @@ status + ปุ่มลัดบรรทัดท้าย · คำตอบ 
 - ข้อความเป็น JSONL ที่ `~/.rin/sessions/<id>.jsonl`; id ล่าสุดที่ `~/.rin/last_session`
 - `rin -c` / `rin --session <id>` เล่นต่อ; TUI แสดง `resumed session … (N messages)`
 - `./RIN.md` และ `~/.rin/RIN.md` โหลดเข้า system prompt; tool `memory` หรือ `/note` เพิ่ม note; `/memory` ดู
+
+### Skills (Agent Skills / SKILL.md)
+
+- auto-detect skills เพื่อให้ทำตาม workflow ของ repo:
+  - project: `.agents/skills/`, `.rin/skills/`, `.claude/skills/`, `.pi/skills/` ใน cwd และ folder แม่ (รองรับ monorepo; ข้าม folder ซ่อนกับ `node_modules`)
+  - user: `~/.agents/skills/`, `~/.rin/skills/`, `~/.claude/skills/`, `~/.pi/skills/`, `~/.pi/agent/skills/`
+- skill = folder ที่มี `SKILL.md` (frontmatter `name`, `description`, จะใส่ `disable-model-invocation: true` ด้วยก็ได้) พร้อม `scripts/`, `references/`, `assets/`; หรือไฟล์ `.md` เดี่ยวที่มี description วางที่ root ของ skills folder · ต้องมี description
+- project ทับ user; ชื่อซ้ำกันใช้ตัวที่เจอก่อน
+- progressive disclosure: system prompt ใส่แค่ `<name>/<description>/<location>`; โมเดลจะอ่าน `SKILL.md` ด้วย tool `read` เมื่อตรงงาน แล้วใช้ไฟล์ใน skill ตาม directory นั้น
+- `rin skills` และ `/skills` ใน TUI / plain REPL ดูรายการที่เจอ
 
 ### Streaming
 
@@ -89,18 +100,19 @@ tui/app.blood                    rin.tui — App state, draw/update/on_event, wo
 agent/agent.blood                rin.agent — Agent: loop, system prompt, compaction
 provider/provider.blood          rin.provider — Provider: curl SSE stream, models, post
 stream/accum.blood               rin.stream — Accum: SSE deltas + tool_call + usage
+skills/skills.blood              rin.skills — ค้นหา Agent Skills, parse frontmatter, prompt section
 tokenizer/tokenizer.blood        rin.tokenizer — Tokenizer: heuristic + calibration
 tools/tools.blood                rin.tools — Tools: specs + run ของ 5 tools
 session/session.blood            rin.session — Session: JSONL save/load/list/mark-last
 memory/memory.blood              rin.memory — Memory: RIN.md load/append
 util/util.blood                  rin.util — helper JSON/path/text, wrapping, constants
-*/`*_tests.blood`                unit tests (util, memory, tools, stream, tokenizer, agent, tui)
+*/`*_tests.blood`                unit tests (util, memory, tools, stream, tokenizer, skills, agent, tui)
 ```
 
 ## Tests
 
 ```bash
-blood test                # 21 tests (ต้องมี Clang สำหรับ TUI TestApp test)
+blood test                # 27 tests (ต้องมี Clang สำหรับ TUI TestApp test)
 blood test --engine vm    # เฉพาะ pure tests (ไม่มี TUI/host)
 ```
 

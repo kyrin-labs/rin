@@ -12,6 +12,7 @@ USAGE
   rin -c, --continue           resume the most recent session
   rin --session <ID>           resume a specific session
   rin sessions                 list saved sessions
+  rin skills                   list skills found in this repo and user dirs
   rin models                   list models from OpenCode Go (raw JSON)
   rin --version                print version
 
@@ -30,6 +31,12 @@ ENV
 SESSION & MEMORY
   Sessions: ~/.rin/sessions/<id>.jsonl   (resume with -c or --session)
   Memory:   ./RIN.md and ~/.rin/RIN.md   (loaded into the system prompt; memory tool or /note)
+
+SKILLS
+  Auto-detected (SKILL.md folders) from .agents/skills, .rin/skills, .claude/skills,
+  .pi/skills in the working directory and parent folders, plus ~/.agents/skills,
+  ~/.rin/skills, ~/.claude/skills, ~/.pi/skills and ~/.pi/agent/skills.
+  Only name/description/path are advertised; the model reads SKILL.md when needed.
 """
 }
 
@@ -44,6 +51,7 @@ Commands:
   /new               reset the conversation context
   /memory            show loaded memory (RIN.md files)
   /note <text>       append a note to ./RIN.md
+  /skills            list skills detected in this repo and user dirs
 """
 }
 
@@ -160,6 +168,12 @@ pub fn run_plain_repl(mut a: rin.agent.Agent) -> u8 needs { std.sys.Stdio, std.s
                     std.sys.Stdio.write_out("$id\n")?
                 }
             }
+            continue
+        }
+        if t == "/skills" {
+            let sk = rin.skills.discover(a.cwd, a.home)
+            std.sys.Stdio.write_out(rin.skills.format_list(sk))?
+            std.sys.Stdio.write_out("\n")?
             continue
         }
         if t == "/memory" {

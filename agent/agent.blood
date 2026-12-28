@@ -84,6 +84,12 @@ pub fn Agent.system_prompt(a: Agent) -> str needs { std.sys.Fs } {
         b.push_str("\n\nProject memory (RIN.md):\n")
         b.push_str(mem)
     }
+    let skills = rin.skills.discover(a.cwd, a.home)
+    let sec = rin.skills.prompt_section(skills)
+    if !sec.is_empty() {
+        b.push_str("\n\n")
+        b.push_str(sec)
+    }
     b.to_str() ?? ""
 }
 

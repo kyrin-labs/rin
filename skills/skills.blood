@@ -1,0 +1,312 @@
+namespace rin.skills
+
+/// A skill discovered from a repository or user skills directory.
+/// Follows the Agent Skills spec: directory with SKILL.md (YAML frontmatter: name, description)
+/// plus optional scripts/, references/, assets/.
+pub struct Skill {
+    pub name: str,
+    pub description: str,
+    pub path: str,
+    pub dir: str,
+    pub origin: str,
+    pub source: str,
+    pub disable_model: bool,
+}
+
+const MAX_DEPTH: u64 = 3
+
+fn basename(p: str) -> str {
+    let mut_s = p.trim().clone()
+    while mut_s.len() > 1 && mut_s.ends_with("/") {
+        mut_s = mut_s[0..mut_s.len() - 1].clone()
+    }
+    let n = mut_s.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        if mut_s.byte(i) == 47 {
+            return mut_s[i + 1..n].clone()
+        }
+    }
+    mut_s.clone()
+}
+
+fn parent_dir(p: str) -> str {
+    let mut_s = p.trim().clone()
+    while mut_s.len() > 1 && mut_s.ends_with("/") {
+        mut_s = mut_s[0..mut_s.len() - 1].clone()
+    }
+    if mut_s == "/" || mut_s.is_empty() {
+        return "/"
+    }
+    let n = mut_s.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        if mut_s.byte(i) == 47 {
+            if i == 0 {
+                return "/"
+            }
+            return mut_s[0..i].clone()
+        }
+    }
+    "."
+}
+
+fn strip_md(name: str) -> str {
+    if name.ends_with(".md") {
+        name[0..name.len() - 3].clone()
+    } else {
+        name.clone()
+    }
+}
+
+fn strip_quotes(v: str) -> str {
+    let n = v.len()
+    if n >= 2 {
+        let a = v.byte(0)
+        let b = v.byte(n - 1)
+        if (a == 34 && b == 34) || (a == 39 && b == 39) {
+            return v[1..n - 1].clone()
+        }
+    }
+    v.clone()
+}
+
+fn colon_at(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 58 {
+            return i
+        }
+        i += 1
+    }
+    999999
+}
+
+fn is_dir(p: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _e = std.sys.Fs.list(p)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Parse a SKILL.md (or loose .md skill) text. Returns .None when description is missing.
+pub fn parse_skill(text: str, fallback_name: str, path: str, dir: str, origin: str, source: str) -> Option<Skill> {
+    let lines = text.lines()
+    let n = lines.len()
+    if n == 0 {
+        return .None
+    }
+    let first = lines.get_cloned(0) ?? ""
+    if first.trim() != "---" {
+        return .None
+    }
+    let fm_name = ""
+    let desc = ""
+    let disable = false
+    let closed = false
+    let mode: u64 = 0
+    let i: u64 = 1
+    while i < n {
+        let raw = lines.get_cloned(i) ?? ""
+        let t = raw.trim()
+        if t == "---" {
+            closed = true
+            break
+        }
+        let indented = raw.starts_with(" ") || raw.starts_with("\t")
+        if mode > 0 && (indented || t.is_empty()) {
+            if !t.is_empty() {
+                if mode == 1 {
+                    if !desc.is_empty() {
+                        desc.push(" ")
+                    }
+                    desc.push(t.clone())
+                } else {
+                    desc.push("\n")
+                    desc.push(t.clone())
+                }
+            }
+            i += 1
+            continue
+        }
+        mode = 0
+        let c = colon_at(t)
+        if c < 999999 {
+            let key = t[0..c].trim().clone()
+            let val = t[c + 1..t.len()].trim().clone()
+            if key == "name" {
+                fm_name = strip_quotes(val)
+            } else if key == "description" {
+                if val == ">" || val == ">-" || val == "|" || val == "|-" {
+                    if val.starts_with(">") {
+                        mode = 1
+                    } else {
+                        mode = 2
+                    }
+                } else {
+                    desc = strip_quotes(val)
+                }
+            } else if key == "disable-model-invocation" {
+                disable = val == "true"
+            }
+        }
+        i += 1
+    }
+    if !closed || desc.trim().is_empty() {
+        return .None
+    }
+    let nm = if fm_name.is_empty() { fallback_name.clone() } else { fm_name.clone() }
+    .Some(Skill {
+        name: nm,
+        description: desc.trim().clone(),
+        path: path.clone(),
+        dir: dir.clone(),
+        origin: origin.clone(),
+        source: source.clone(),
+        disable_model: disable,
+    })
+}
+
+fn add_skill(mut out: Vec<Skill>, mut seen: Vec<str>, text: str, fallback_name: str, path: str, dir: str, origin: str, source: str) {
+    if parse_skill(text, fallback_name, path, dir, origin, source) is .Some(sk) {
+        if !seen.contains(sk.name.clone()) {
+            let nm = sk.name.clone()
+            seen.push(move nm)
+            out.push(sk)
+        }
+    }
+}
+
+fn scan_dir(mut out: Vec<Skill>, mut seen: Vec<str>, dir: str, origin: str, source: str, depth: u64, allow_loose: bool) needs { std.sys.Fs } {
+    let skill_md = "$dir/SKILL.md"
+    let txt = rin.util.read_opt(skill_md)
+    if !txt.is_empty() {
+        let fb = basename(dir)
+        add_skill(mut out, mut seen, txt, fb, skill_md, dir, origin, source)
+        return
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => {
+        return
+    } }
+    for e in entries {
+        let name = e.name.clone()
+        if name.starts_with(".") || name == "node_modules" {
+            continue
+        }
+        let full = "$dir/$name"
+        if allow_loose && name.ends_with(".md") {
+            let txt2 = rin.util.read_opt(full)
+            if !txt2.is_empty() {
+                let fb = strip_md(name)
+                add_skill(mut out, mut seen, txt2, fb, full, dir, origin, source)
+                continue
+            }
+        }
+        if depth < MAX_DEPTH && is_dir(full) {
+            scan_dir(mut out, mut seen, full, origin, source, depth + 1, false)
+        }
+    }
+}
+
+fn scan_root(mut out: Vec<Skill>, mut seen: Vec<str>, root: str, source: str) needs { std.sys.Fs } {
+    if is_dir(root) {
+        scan_dir(mut out, mut seen, root, root, source, 0, true)
+    }
+}
+
+/// Discover skills in project roots `.agents/skills`, `.rin/skills`, `.claude/skills`, `.pi/skills`
+/// (cwd first, then ancestor directories) and user roots in the home directory.
+/// Project skills override user skills; the first skill with a given name wins.
+pub fn discover(cwd: str, home: str) -> Vec<Skill> needs { std.sys.Fs } {
+    let out = Vec.new<Skill>()
+    let seen = Vec.new<str>()
+    let mut_dir = if cwd.is_empty() { ".".clone() } else { cwd.trim().clone() }
+    let lvl: u64 = 0
+    while lvl < 16 {
+        scan_root(mut out, mut seen, "$mut_dir/.agents/skills", "project")
+        scan_root(mut out, mut seen, "$mut_dir/.rin/skills", "project")
+        scan_root(mut out, mut seen, "$mut_dir/.claude/skills", "project")
+        scan_root(mut out, mut seen, "$mut_dir/.pi/skills", "project")
+        if mut_dir == "/" || mut_dir == "." || mut_dir.is_empty() {
+            break
+        }
+        let up = parent_dir(mut_dir.clone())
+        if up == mut_dir {
+            break
+        }
+        mut_dir = up
+    }
+    scan_root(mut out, mut seen, "$home/.agents/skills", "user")
+    scan_root(mut out, mut seen, "$home/.rin/skills", "user")
+    scan_root(mut out, mut seen, "$home/.claude/skills", "user")
+    scan_root(mut out, mut seen, "$home/.pi/skills", "user")
+    scan_root(mut out, mut seen, "$home/.pi/agent/skills", "user")
+    out
+}
+
+/// The system-prompt section advertised to the model (progressive disclosure: name, description,
+/// absolute location only; the model reads SKILL.md with the read tool when it needs the body).
+pub fn prompt_section(skills: Vec<Skill>) -> str {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < skills.len() {
+        if skills.get_cloned(i) is .Some(s) {
+            if !s.disable_model {
+                count += 1
+            }
+        }
+        i += 1
+    }
+    if count == 0 {
+        return ""
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("Skills available in this project. When a task matches a skill, first read its SKILL.md with the read tool (absolute path is in <location>), then follow its instructions; resolve scripts/, references/, and assets/ relative to that file.\n<skills>\n")
+    let j: u64 = 0
+    while j < skills.len() {
+        if skills.get_cloned(j) is .Some(s) {
+            if !s.disable_model {
+                b.push_str("  <skill>\n    <name>")
+                b.push_str(s.name)
+                b.push_str("</name>\n    <description>")
+                b.push_str(s.description)
+                b.push_str("</description>\n    <location>")
+                b.push_str(s.path)
+                b.push_str("</location>\n  </skill>\n")
+            }
+        }
+        j += 1
+    }
+    b.push_str("</skills>")
+    b.to_str() ?? ""
+}
+
+/// Human-readable list for `/skills` and `rin skills`.
+pub fn format_list(skills: Vec<Skill>) -> str {
+    if skills.len() == 0 {
+        return "(no skills found — looked in .agents/skills, .rin/skills, .claude/skills, .pi/skills)"
+    }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < skills.len() {
+        if skills.get_cloned(i) is .Some(s) {
+            b.push_str("  ")
+            b.push_str(s.name)
+            b.push_str("  [")
+            b.push_str(s.source)
+            b.push_str("]")
+            if s.disable_model {
+                b.push_str("  (manual)")
+            }
+            b.push_str("\n    ")
+            b.push_str(s.description)
+            b.push_str("\n    ")
+            b.push_str(s.path)
+            b.push_str("\n")
+        }
+        i += 1
+    }
+    b.to_str() ?? ""
+}

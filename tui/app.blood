@@ -34,6 +34,7 @@ Commands:
   /new               reset the conversation context
   /memory            show loaded memory (RIN.md files)
   /note <text>       append a note to ./RIN.md
+  /skills            list skills detected in this repo and user dirs
 Enter sends a request; PgUp / PgDn scroll the transcript; Ctrl+C quits.
 """
 }
@@ -125,6 +126,11 @@ fn slash(mut s: App, cmd: str) -> i32 needs { std.sys.Fs, std.sys.Process, std.s
             }
             s.push_entry(b.to_str() ?? "")
         }
+        return 1
+    }
+    if cmd == "/skills" {
+        let sk = rin.skills.discover(s.agent.cwd, s.agent.home)
+        s.push_entry(rin.skills.format_list(sk))
         return 1
     }
     if cmd == "/memory" {
@@ -368,6 +374,10 @@ pub fn run(mut agent: rin.agent.Agent) -> u8 needs { std.sys.Host, std.os.Libc, 
     let n = app.agent.msgs.len()
     if n > 1 {
         app.push_entry("resumed session ${app.agent.session.id} ($n messages)")
+    }
+    let sk = rin.skills.discover(app.agent.cwd, app.agent.home)
+    if sk.len() > 0 {
+        app.push_entry("skills detected: ${sk.len()} — type /skills to list")
     }
     let status = scope {
         let task = fork { worker(move inbox.sink(), waker, req_path, stop_path, curl_tmp, prov) }
