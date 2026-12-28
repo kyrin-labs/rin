@@ -1,0 +1,519 @@
+namespace rin
+
+const VERSION: str = "0.1.0"
+const BASE_URL: str = "https://opencode.ai/inference/go"
+const CHAT_URL: str = "https://opencode.ai/inference/go/v1/chat/completions"
+const MODELS_URL: str = "https://opencode.ai/inference/go/v1/models"
+const DEFAULT_MODEL: str = "deepseek-v4.1-flash"
+const DEFAULT_MAX_STEPS: u64 = 30
+const OUTPUT_LIMIT: u64 = 60000
+
+pub struct Config {
+    pub model: str
+    pub cwd: str
+    pub max_steps: u64
+    pub api_key: str
+    pub prompt: str
+}
+
+fn usage() -> str {
+    """
+rin — minimal coding agent (Blood, OpenCode Go only)
+
+USAGE
+  rin [OPTIONS] "PROMPT"        run one task in the current directory
+  rin -p "PROMPT"               same, explicit flag
+  rin models                    list models from OpenCode Go (raw JSON)
+  rin --version                 print version
+
+OPTIONS
+  -m, --model <ID>              model id (default: deepseek-v4.1-flash; env RIN_MODEL)
+  --cwd <DIR>                   working directory (default: current directory)
+  --max-steps <N>               tool-loop limit (default: 30)
+  -h, --help                    this help
+
+ENV
+  OPENCODE_GO_API_KEY           API key (required; falls back to ~/.atlasr/opencode_go.key)
+  RIN_MODEL                     default model id
+"""
+}
+
+fn json_escape(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) {
+        if c == 34 {
+            b.push_str("\\\"")
+        } else if c == 92 {
+            b.push_str("\\\\")
+        } else if c == 10 {
+            b.push_str("\\n")
+        } else if c == 13 {
+            b.push_str("\\r")
+        } else if c == 9 {
+            b.push_str("\\t")
+        } else if c < 32 {
+            b.push_byte(32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+fn tools_json() -> str {
+    """
+[
+  {"type":"function","function":{"name":"bash","description":"Run a shell command with sh -c in the working directory. Returns stdout and stderr (truncated to 60000 bytes).","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run"}},"required":["command"]}}},
+  {"type":"function","function":{"name":"read","description":"Read a text file. Returns the file content; optional 1-based line offset and limit.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"1-based first line (optional)"},"limit":{"type":"integer","description":"max lines (optional)"}},"required":["path"]}}},
+  {"type":"function","function":{"name":"write","description":"Create or overwrite a file with the given content.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
+  {"type":"function","function":{"name":"edit","description":"Replace all occurrences of old with new in a file. Fails if old is not found.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}}}
+]
+"""
+}
+
+fn system_prompt(cwd: str) -> str {
+    """
+You are Rin, a minimal coding agent working inside the user's project directory.
+
+You can use the tools: bash, read, write, edit.
+Act directly and do not ask for permission. Inspect the repository before changing it.
+Prefer the smallest change that satisfies the request. Run tests or checks when useful.
+When you are done, reply with a short summary of what you changed.
+
+Working directory: $cwd
+"""
+}
+
+fn api_key() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("OPENCODE_GO_API_KEY") is .Some(k) {
+        let t = k.trim()
+        if !t.is_empty() {
+            return .Some(t.clone())
+        }
+    }
+    if std.sys.Env.var("RIN_API_KEY") is .Some(k) {
+        let t = k.trim()
+        if !t.is_empty() {
+            return .Some(t.clone())
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let path = "$home/.atlasr/opencode_go.key"
+    let txt = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    let t = txt.trim()
+    if t.is_empty() { .None } else { .Some(t.clone()) }
+}
+
+fn current_dir() -> str needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.shell_command("pwd")
+    let out = try { std.sys.run_bytes(cmd, 4096)? } catch { std.sys.IoError { .. } => {
+        return "."
+    } }
+    let s = std.text.from_utf8(out.stdout) ?? "."
+    let t = s.trim()
+    if t.is_empty() { "." } else { t.clone() }
+}
+
+fn tmp_path() -> str needs { std.sys.Env, std.sys.Process } {
+    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    "$dir/rin-req-$pid.json"
+}
+
+fn curl_post(url: str, api_key: str, body: str) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let tmp = tmp_path()
+    try { std.sys.write_text(tmp, body)? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("rin: cannot write temp file $tmp")
+        return ""
+    } }
+    let pid = std.sys.Process.pid()
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: ["-sS", "--max-time", "600", "-H", "Content-Type: application/json", "-H", "Authorization: Bearer ${api_key}", "-H", "x-opencode-session: rin-$pid", "-H", "x-opencode-client: rin", "--data-binary", "@$tmp", url.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let out = try { std.sys.run_bytes(cmd, 16_000_000)? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("rin: failed to run curl")
+        return ""
+    } }
+    try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => {} }
+    let so = std.text.from_utf8(out.stdout) ?? ""
+    if so.is_empty() {
+        let se = std.text.from_utf8(out.stderr) ?? ""
+        std.sys.Stdio.eprintln("rin: curl error: $se")
+    }
+    so
+}
+
+fn curl_models(api_key: str) -> str needs { std.sys.Stdio, std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: ["-sS", "--max-time", "60", "-H", "Authorization: Bearer ${api_key}", MODELS_URL],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let out = try { std.sys.run_bytes(cmd, 8_000_000)? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("rin: failed to run curl")
+        return ""
+    } }
+    let so = std.text.from_utf8(out.stdout) ?? ""
+    if so.is_empty() {
+        let se = std.text.from_utf8(out.stderr) ?? ""
+        std.sys.Stdio.eprintln("rin: curl error: $se")
+    }
+    so
+}
+
+fn opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+fn str_field(c: std.json.Cursor, key: str) -> str {
+    try { c.field(key)?.as_str()? } catch { std.json.Bad { .. } => "" }
+}
+
+fn u64_field(c: std.json.Cursor, key: str) -> u64 {
+    try { c.field(key)?.as_u64()? } catch { std.json.Bad { .. } => 0 }
+}
+
+fn json_unescape(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let bs = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bs.len() {
+        let c = bs[i]
+        if c == 92 && i + 1 < bs.len() {
+            let n = bs[i + 1]
+            if n == 110 { b.push_byte(10) }
+            else if n == 114 { b.push_byte(13) }
+            else if n == 116 { b.push_byte(9) }
+            else if n == 34 { b.push_byte(34) }
+            else if n == 92 { b.push_byte(92) }
+            else if n == 47 { b.push_byte(47) }
+            else { b.push_byte(n) }
+            i += 1
+        } else {
+            b.push_byte(c)
+        }
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+fn resolve_path(cwd: str, path: str) -> str {
+    if path.starts_with("/") {
+        path.clone()
+    } else if cwd == "" || cwd == "." {
+        path.clone()
+    } else if cwd.ends_with("/") {
+        "$cwd$path"
+    } else {
+        "$cwd/$path"
+    }
+}
+
+fn lines_slice(text: str, offset: u64, limit: u64) -> str {
+    if offset <= 1 && limit == 0 {
+        return text.clone()
+    }
+    let lines = text.lines()
+    let start: u64 = if offset > 1 { offset - 1 } else { 0 }
+    let mut_end: u64 = lines.len()
+    if limit > 0 && start + limit < mut_end {
+        mut_end = start + limit
+    }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < mut_end && i < lines.len() {
+        if i > start { b.push_str("\n") }
+        let line = lines.get_cloned(i) ?? ""
+        b.push_str(line)
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+fn run_tool(cwd: str, name: str, args_json: str) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let c = std.json.Cursor.new(std.bytes.of_str(args_json))
+    if name == "bash" {
+        let command = str_field(c, "command")
+        if command.is_empty() {
+            return "error: missing command"
+        }
+        let cmd = std.sys.shell_command(command)
+        cmd.cwd = cwd.clone()
+        let out = try { std.sys.run_bytes(cmd, OUTPUT_LIMIT)? } catch { std.sys.IoError { .. } => {
+            return "error: failed to run command"
+        } }
+        let so = std.text.from_utf8(out.stdout) ?? ""
+        let se = std.text.from_utf8(out.stderr) ?? ""
+        let tail = if out.truncated { "\n[output truncated]" } else { "" }
+        return "stdout:\n$so\nstderr:\n$se$tail"
+    } else if name == "read" {
+        let path = str_field(c, "path")
+        let full = resolve_path(cwd, path)
+        let text = try { std.sys.Fs.read_text(full)? } catch { std.sys.IoError { .. } => {
+            return "error: cannot read $full"
+        }, std.Malformed { .. } => {
+            return "error: $full is not valid UTF-8"
+        } }
+        let offset = u64_field(c, "offset")
+        let limit = u64_field(c, "limit")
+        return lines_slice(text, offset, limit)
+    } else if name == "write" {
+        let path = str_field(c, "path")
+        let content = str_field(c, "content")
+        let full = resolve_path(cwd, path)
+        let parent = try { std.path.parent(full)? } catch { NotFound { .. } => "" }
+        if !parent.is_empty() && parent != "/" {
+            try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => {} }
+        }
+        try { std.sys.write_text(full, content)? } catch { std.sys.IoError { .. } => {
+            return "error: cannot write $full"
+        } }
+        return "wrote ${content.len()} bytes to $full"
+    } else if name == "edit" {
+        let path = str_field(c, "path")
+        let old = str_field(c, "old")
+        let new = str_field(c, "new")
+        let full = resolve_path(cwd, path)
+        let text = try { std.sys.Fs.read_text(full)? } catch { std.sys.IoError { .. } => {
+            return "error: cannot read $full"
+        }, std.Malformed { .. } => {
+            return "error: $full is not valid UTF-8"
+        } }
+        if !text.contains(old) {
+            return "error: old string not found in $full"
+        }
+        let next = text.replace(old, new)
+        try { std.sys.write_text(full, next)? } catch { std.sys.IoError { .. } => {
+            return "error: cannot write $full"
+        } }
+        return "edited $full (replaced all occurrences)"
+    }
+    "error: unknown tool $name"
+}
+
+fn build_body(model: str, msgs: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":\"")
+    b.push_str(json_escape(model))
+    b.push_str("\",\"messages\":[")
+    let i: u64 = 0
+    while i < msgs.len() {
+        if i > 0 { b.push_str(",") }
+        let m = msgs.get_cloned(i) ?? ""
+        b.push_str(m)
+        i += 1
+    }
+    b.push_str("],\"tools\":")
+    b.push_str(tools_json())
+    b.push_str(",\"tool_choice\":\"auto\",\"stream\":false}")
+    b.to_str() ?? ""
+}
+
+fn api_error(resp: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(resp))
+    if opt_field(c, "error") is .Some(e) {
+        let m = str_field(e, "message")
+        if m.is_empty() { return "unknown API error" }
+        return m
+    }
+    ""
+}
+
+fn run_agent(cfg: Config) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let msgs = Vec.new<str>()
+    msgs.push(move "{\"role\":\"system\",\"content\":\"${json_escape(system_prompt(cfg.cwd))}\"}")
+    msgs.push(move "{\"role\":\"user\",\"content\":\"${json_escape(cfg.prompt)}\"}")
+    let step: u64 = 0
+    while step < cfg.max_steps {
+        let body = build_body(cfg.model, msgs)
+        let resp = curl_post(CHAT_URL, cfg.api_key, body)
+        if resp.is_empty() {
+            return 1
+        }
+        let e = api_error(resp)
+        if !e.is_empty() {
+            std.sys.Stdio.eprintln("rin: API error: $e")
+            return 1
+        }
+        let root = std.json.Cursor.new(std.bytes.of_str(resp))
+        let choice = try { root.field("choices")?.index(0)? } catch { std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("rin: unexpected response (check model/provider): $resp")
+            return 1
+        } }
+        let msg = try { choice.field("message")? } catch { std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("rin: response has no message")
+            return 1
+        } }
+        let rawmsg = try { std.text.from_utf8_slice(msg.raw()?)? } catch { std.json.Bad { .. } => "", std.Malformed { .. } => "" }
+        if rawmsg.is_empty() {
+            std.sys.Stdio.eprintln("rin: cannot read message")
+            return 1
+        }
+        msgs.push(move rawmsg)
+        let content = str_field(msg, "content")
+        if !content.is_empty() {
+            std.sys.Stdio.write_out("$content\n")?
+        }
+        let tcs = opt_field(msg, "tool_calls")
+        if tcs is .Some(orig) {
+            let arr = orig
+            let mut_it = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+            if mut_it is .Some(_first) {
+                while mut_it is .Some(tc) {
+                    let id = str_field(tc, "id")
+                    let func = opt_field(tc, "function")
+                    if func is .Some(f) {
+                        let tname = str_field(f, "name")
+                        let targs = str_field(f, "arguments")
+                        std.sys.Stdio.eprintln("rin: [tool] $tname")
+                        let result = run_tool(cfg.cwd, tname, targs)
+                        msgs.push(move "{\"role\":\"tool\",\"tool_call_id\":\"${json_escape(id)}\",\"content\":\"${json_escape(result)}\"}")
+                    }
+                    mut_it = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+                }
+                step += 1
+            } else {
+                return 0
+            }
+        } else {
+            return 0
+        }
+    }
+    std.sys.Stdio.eprintln("rin: max steps reached (${cfg.max_steps})")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let model = std.sys.Env.var("RIN_MODEL") ?? DEFAULT_MODEL
+    let mut_cwd = current_dir()
+    let max_steps: u64 = DEFAULT_MAX_STEPS
+    let mut_max = max_steps
+    let mut_model = model
+    let mut_prompt = ""
+    let mut_models = false
+    let mut_help = false
+    let mut_version = false
+    let positional = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args.get_cloned(i) ?? ""
+        if a == "-h" || a == "--help" {
+            mut_help = true
+        } else if a == "-V" || a == "--version" {
+            mut_version = true
+        } else if a == "models" && positional.is_empty() && mut_prompt.is_empty() {
+            mut_models = true
+        } else if a == "-m" || a == "--model" {
+            i += 1
+            mut_model = args.get_cloned(i) ?? mut_model
+        } else if a == "--cwd" {
+            i += 1
+            mut_cwd = args.get_cloned(i) ?? mut_cwd
+        } else if a == "--max-steps" {
+            i += 1
+            let raw = args.get_cloned(i) ?? ""
+            mut_max = std.num.parse_u64(raw) ?? DEFAULT_MAX_STEPS
+        } else if a == "-p" {
+            i += 1
+            mut_prompt = args.get_cloned(i) ?? ""
+        } else if mut_prompt.is_empty() && positional.is_empty() {
+            mut_prompt = a
+        } else {
+            positional.push(move a)
+        }
+        i += 1
+    }
+    if mut_help {
+        std.sys.Stdio.write_out(usage())?
+        return 0
+    }
+    if mut_version {
+        std.sys.Stdio.write_out("rin $VERSION\n")?
+        return 0
+    }
+    if !positional.is_empty() {
+        let joined = std.text.join(positional, " ")
+        if mut_prompt.is_empty() { mut_prompt = joined } else { mut_prompt = "${mut_prompt} ${joined}" }
+    }
+    let key_opt = api_key()
+    if key_opt is .None {
+        std.sys.Stdio.eprintln("rin: OPENCODE_GO_API_KEY is not set (or ~/.atlasr/opencode_go.key missing)")
+        return 1
+    }
+    let key = key_opt.unwrap_or("")
+    if mut_models {
+        let raw = curl_models(key)
+        if raw.is_empty() { return 1 }
+        std.sys.Stdio.write_out("$raw\n")?
+        return 0
+    }
+    if mut_prompt.trim().is_empty() {
+        std.sys.Stdio.eprintln("rin: no prompt. Try: rin \"list files\" or rin --help")
+        return 1
+    }
+    let cfg = Config {
+        model: mut_model,
+        cwd: mut_cwd,
+        max_steps: mut_max,
+        api_key: key,
+        prompt: mut_prompt,
+    }
+    run_agent(cfg)?
+}
+
+test "json_escape escapes quotes and newlines" {
+    let got = json_escape("a\"b\nc")
+    assert got == "a\\\"b\\nc"
+}
+
+test "json_escape keeps utf8 bytes" {
+    let got = json_escape("สวัสดี")
+    assert got == "สวัสดี"
+}
+
+test "lines_slice takes a window" {
+    let text = "a\nb\nc\nd"
+    assert lines_slice(text, 0, 0) == text
+    assert lines_slice(text, 2, 2) == "b\nc"
+    assert lines_slice(text, 1, 1) == "a"
+    assert lines_slice(text, 9, 5) == ""
+}
+
+test "resolve_path joins and passes absolute paths" {
+    assert resolve_path("/work", "src/a.ts") == "/work/src/a.ts"
+    assert resolve_path("/work/", "src/a.ts") == "/work/src/a.ts"
+    assert resolve_path("/work", "/etc/hosts") == "/etc/hosts"
+    assert resolve_path("", "a.ts") == "a.ts"
+}
+
+test "tools_json lists the four tools" {
+    let j = tools_json()
+    assert j.contains("\"name\":\"bash\"")
+    assert j.contains("\"name\":\"read\"")
+    assert j.contains("\"name\":\"write\"")
+    assert j.contains("\"name\":\"edit\"")
+}
+
+test "build_body embeds model and messages" {
+    let msgs = Vec.new<str>()
+    msgs.push(move "{\"role\":\"user\",\"content\":\"hi\"}")
+    let body = build_body("deepseek-v4.1-flash", msgs)
+    assert body.starts_with("{\"model\":\"deepseek-v4.1-flash\",\"messages\":[")
+    assert body.contains("\"tools\":[")
+    assert body.ends_with("\"stream\":false}")
+}
+
+test "api_error reads a message" {
+    let e = api_error("{\"error\":{\"message\":\"bad key\"}}")
+    assert e == "bad key"
+    assert api_error("{\"choices\":[]}") == ""
+}
