@@ -1,10 +1,10 @@
-# Rin Agent (MVP)
+# Rin Agent
 
-coding agent ขนาดเล็กที่เขียนด้วยภาษา [Blood](https://blood-lang.org) — ใช้แบบตรง ๆ คล้าย `pi`:
-binary เดียว, 4 tools (`bash`, `read`, `write`, `edit`), **ไม่มี permission gate** และรองรับ provider เดียว:
-**OpenCode Go**
+coding agent แบบ CLI ที่เขียนด้วยภาษา [Blood](https://blood-lang.org) — ใช้ตรง ๆ คล้าย `pi`:
+binary เดียว, 5 tools (`bash`, `read`, `write`, `edit`, `memory`), **ไม่มี permission gate** และรองรับ
+provider เดียว: **OpenCode Go** · มี session บนดิสก์, memory ของโปรเจกต์ และ compaction เมื่อบทสนทนายาว
 
-> สถานะ: prototype (MVP) — one-shot ผ่าน OpenAI-compatible Chat Completions, ยังไม่ streaming
+> สถานะ: prototype (MVP) — Chat Completions ผ่าน `curl`, ยังไม่ streaming
 
 ## Provider (คัดจาก AtlasR)
 
@@ -14,11 +14,10 @@ binary เดียว, 4 tools (`bash`, `read`, `write`, `edit`), **ไม่�
 | chat completions | `https://opencode.ai/inference/go/v1/chat/completions` |
 | models list | `https://opencode.ai/inference/go/v1/models` |
 | auth | `Authorization: Bearer $OPENCODE_GO_API_KEY` |
-| headers | `x-opencode-session: rin-<pid>`, `x-opencode-client: rin` |
+| headers | `x-opencode-session: <session-id>`, `x-opencode-client: rin` |
 | model เริ่มต้น | `deepseek-v4.1-flash` (เปลี่ยนด้วย `--model` หรือ `RIN_MODEL`) |
 
-คีย์อ่านจาก `OPENCODE_GO_API_KEY` (หรือ `RIN_API_KEY`); ถ้าไม่ตั้ง จะ fallback ไปที่
-`~/.atlasr/opencode_go.key` (คีย์เดียวกับ AtlasR) · `rin models` พิมพ์ JSON ของ `/models`
+คีย์อ่านจาก `OPENCODE_GO_API_KEY` (หรือ `RIN_API_KEY`) ถ้าไม่ตั้งจะ fallback ไป `~/.atlasr/opencode_go.key`
 
 ## Build
 
@@ -36,35 +35,74 @@ blood build -o rin
 ## ใช้งาน
 
 ```bash
-export OPENCODE_GO_API_KEY=...        # หรือใช้ ~/.atlasr/opencode_go.key
-rin "list the files in this repo and tell me what it does"
+rin                                    # interactive session
+rin "list the files in this repo"      # one-shot (บันทึก session ไว้)
 rin -p "create hello.py that prints hi, run it with python3"
-rin --model kimi-k3.1-pro "fix the failing test"
-rin --cwd ~/gh-project-ywei/sitebox "summarize the dashboard directory"
+rin -c                                 # เล่น session ล่าสุดต่อ
+rin --session s-...                    # เล่น session ที่ระบุ
+rin sessions                           # ดู session ทั้งหมด
+rin --model kimi-k3.1-pro
+rin --cwd ~/some/repo
 rin models
 rin --help
 ```
 
-## Tools
+### Interactive
 
-- `bash` — รัน `sh -c <command>` ใน working directory
-- `read` — อ่านไฟล์ (`offset`, `limit` แบบ 1-based ได้)
-- `write` — สร้าง/เขียนทับไฟล์ (สร้าง parent dir ให้)
-- `edit` — แทน `old` ด้วย `new` ทุกที่ในไฟล์
+```
+rin> fix the failing test in tests/api.test.ts
+rin> /compact
+rin> /model deepseek-v4.1-flash
+rin> /note this repo uses tabs
+rin> /exit
+```
 
-ไม่มีคำถามขออนุญาต — tool รันใน directory ที่ตั้งด้วย `--cwd` โดยตรง
+คำสั่ง: `/help`, `/exit`, `/quit`, `/model <id>`, `/compact`, `/sessions`, `/new`, `/memory`, `/note <text>`
+
+### Sessions
+
+- ทุก run เขียนข้อความเป็น JSONL ที่ `~/.rin/sessions/<id>.jsonl`; id ล่าสุดเก็บที่ `~/.rin/last_session`
+- `rin -c` เล่นต่อ session ล่าสุด; `rin --session <id>` เล่น session ที่ระบุ
+- session id ถูกส่งเป็น header `x-opencode-session`
+- `/new` ล้างประวัติในหน่วยความจำ เริ่ม context ใหม่ใน session เดิม
+
+### Memory
+
+- `./RIN.md` (โปรเจกต์) และ `~/.rin/RIN.md` (global) ถูกโหลดเข้า system prompt อัตโนมัติ
+- โมเดลเรียก tool `memory` เพื่อเพิ่ม note ลง `./RIN.md` ได้
+- `/note <text>` เพิ่ม bullet ลง `./RIN.md`; `/memory` แสดง memory ที่โหลดอยู่
+
+### Compaction
+
+- ก่อนเรียกโมเดลทุกครั้ง Rin ประเมินขนาดประวัติ (`chars / 4`) ถ้าเกิน `--compact-at`
+  (ค่าเริ่มต้น `100000` tokens, env `RIN_COMPACT_AT`) จะสรุปข้อความเก่าเป็น
+  `[Earlier conversation summary]` หนึ่งข้อความ และเก็บข้อความล่าสุดไว้ตามเดิม
+- turn ปัจจุบัน (ตั้งแต่ user message ล่าสุด) ไม่ถูกยุบ เพื่อให้ tool call/result ยังจับคู่กันอยู่
+- `/compact` สั่งเองได้ และ session file จะถูกเขียนใหม่เป็นประวัติที่ยุบแล้ว
+- ทดสอบเร็ว ๆ ด้วย `--compact-at 50`
+
+### Tools
+
+- `bash`, `read`, `write`, `edit`, `memory` — ไม่มีคำถามขออนุญาต รันใน `--cwd` โดยตรง
+
+## Layout
+
+```
+package.blood   Blood manifest (entry: rin.main)
+main.blood      ทั้ง agent: CLI, REPL, sessions, memory, compaction, provider, tools, tests
+```
 
 ## Tests
 
 ```bash
-blood test --engine vm
+blood test --engine vm     # 12 unit tests (ไม่ต้องมี Clang)
 ```
 
 ## ข้อจำกัด (MVP)
 
-- one-shot อย่างเดียว; ยังไม่มี session, memory, compaction
 - ยังไม่ streaming
 - provider เดียว (OpenCode Go)
+- ยังไม่มี tokenizer — compaction ใช้การประเมิน `chars / 4`
 - ยังไม่มี git/worktree/tombstone
 - `edit` แทนทุกที่และไม่ใช่ fuzzy match
 - HTTP เรียกผ่าน `curl` เพื่อเลี่ยง TLS ที่ยังไม่ออดิตของ Blood
