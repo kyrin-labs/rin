@@ -1,0 +1,35 @@
+namespace rin.stream
+
+test "accum collects content deltas" {
+    let a = rin.stream.Accum.new()
+    let d1 = a.feed_line("data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}")
+    let d2 = a.feed_line("data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}")
+    let d3 = a.feed_line("data: [DONE]")
+    assert d1 == "hel"
+    assert d2 == "lo"
+    assert d3 == ""
+    assert a.content == "hello"
+    assert a.done
+    assert a.raw_message() == "{\"role\":\"assistant\",\"content\":\"hello\"}"
+}
+
+test "accum assembles streamed tool call fragments" {
+    let a = rin.stream.Accum.new()
+    let _ = a.feed_line("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"com\"}}]}}]}")
+    let _ = a.feed_line("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"mand\\\":\\\"ls\\\"}\"}}]}}]}")
+    assert a.has_tools()
+    let raw = a.raw_message()
+    assert raw.contains("\"name\":\"bash\"")
+    assert raw.contains("command")
+    assert raw.contains("\"id\":\"call_1\"")
+}
+
+test "accum reads usage and error chunks" {
+    let a = rin.stream.Accum.new()
+    let _ = a.feed_line("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":123,\"completion_tokens\":9}}")
+    assert a.prompt_tokens == 123
+    assert a.completion_tokens == 9
+    let e = rin.stream.Accum.new()
+    let _ = e.feed_line("data: {\"error\":{\"message\":\"bad key\"}}")
+    assert e.error == "bad key"
+}

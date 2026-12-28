@@ -1,0 +1,32 @@
+namespace rin.tokenizer
+
+test "raw_text counts words, punctuation and digits" {
+    assert rin.tokenizer.raw_text("hello world") >= 2
+    assert rin.tokenizer.raw_text("{\"a\":1}") >= 5
+    assert rin.tokenizer.raw_text("") == 0
+}
+
+test "raw_text handles thai and digit runs" {
+    let thai = rin.tokenizer.raw_text("สวัสดี")
+    assert thai >= 3
+    let digits = rin.tokenizer.raw_text("123456789")
+    assert digits == 3
+}
+
+test "raw_request adds framing per message and tools" {
+    let msgs = Vec.new<str>()
+    msgs.push(move "{\"role\":\"user\",\"content\":\"hi\"}")
+    let a = rin.tokenizer.raw_request(msgs, "")
+    let b = rin.tokenizer.raw_request(msgs, "[{\"type\":\"function\"}]")
+    assert a > 4
+    assert b > a
+}
+
+test "calibrate scales the estimate toward provider usage" {
+    let t = rin.tokenizer.Tokenizer.new()
+    assert t.count_text("hello world") == rin.tokenizer.raw_text("hello world")
+    t.calibrate(100, 50)
+    assert t.num == 100
+    assert t.den == 50
+    assert t.count_text("hello world") == rin.tokenizer.raw_text("hello world") * 2
+}

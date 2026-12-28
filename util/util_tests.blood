@@ -1,0 +1,47 @@
+namespace rin.util
+
+test "json_escape escapes quotes and newlines" {
+    let got = rin.util.json_escape("a\"b\nc")
+    assert got == "a\\\"b\\nc"
+}
+
+test "json_escape keeps utf8 bytes" {
+    let got = rin.util.json_escape("สวัสดี")
+    assert got == "สวัสดี"
+}
+
+test "lines_slice takes a window" {
+    let text = "a\nb\nc\nd"
+    assert rin.util.lines_slice(text, 0, 0) == text
+    assert rin.util.lines_slice(text, 2, 2) == "b\nc"
+    assert rin.util.lines_slice(text, 1, 1) == "a"
+    assert rin.util.lines_slice(text, 9, 5) == ""
+}
+
+test "resolve_path joins and passes absolute paths" {
+    assert rin.util.resolve_path("/work", "src/a.ts") == "/work/src/a.ts"
+    assert rin.util.resolve_path("/work/", "src/a.ts") == "/work/src/a.ts"
+    assert rin.util.resolve_path("/work", "/etc/hosts") == "/etc/hosts"
+    assert rin.util.resolve_path("", "a.ts") == "a.ts"
+}
+
+test "api_error reads a message" {
+    let e = rin.util.api_error("{\"error\":{\"message\":\"bad key\"}}")
+    assert e == "bad key"
+    assert rin.util.api_error("{\"choices\":[]}") == ""
+}
+
+test "str_field and opt_field read json" {
+    let c = std.json.Cursor.new(std.bytes.of_str("{\"role\":\"user\",\"n\":3}"))
+    assert rin.util.str_field(c, "role") == "user"
+    assert rin.util.u64_field(c, "n") == 3
+    assert rin.util.str_field(c, "missing") == ""
+}
+
+test "wrap_lines wraps long text and keeps paragraph breaks" {
+    let ls = rin.util.wrap_lines("hello world this is a long line for wrapping\n\nnext", 16)
+    assert ls.len() >= 3
+    for l in ls {
+        assert l.len() <= 20
+    }
+}

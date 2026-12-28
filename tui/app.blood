@@ -1,10 +1,13 @@
-namespace rin.tui_app
+namespace rin.tui
 
-/// Message type for the TUI runtime (must stay Copy; keys are handled in on_event).
-@derive(Copy)
-pub enum Msg { Noop }
+/// Messages delivered to the TUI from the streaming worker.
+pub enum Msg {
+    Ping,
+    Delta { text: str },
+    Done { raw: str, error: str, prompt_tokens: u64 },
+}
 
-/// TUI component: owns the visible transcript, input box, scroll offset and the agent.
+/// TUI component: owns the visible transcript, input box, stream buffer and the agent.
 pub struct App {
     pub agent: rin.agent.Agent,
     pub input: tui.TextInputState,
@@ -14,9 +17,13 @@ pub struct App {
     pub scroll: u64,
     pub width: u64,
     pub height: u64,
+    /// 0 = idle, 1 = waiting for the model (a job file is in flight)
+    pub phase: u64,
+    pub stream_buf: str,
+    pub req_path: str,
 }
 
-fn tui_help() -> str {
+fn help_text() -> str {
     """
 Commands:
   /help              show this help
@@ -31,7 +38,7 @@ Enter sends a request; PgUp / PgDn scroll the transcript; Ctrl+C quits.
 """
 }
 
-pub fn App.new(agent: rin.agent.Agent) -> App {
+pub fn App.new(agent: rin.agent.Agent, req_path: str) -> App {
     App {
         agent: agent.clone(),
         input: tui.TextInputState.single_line(),
@@ -41,6 +48,9 @@ pub fn App.new(agent: rin.agent.Agent) -> App {
         scroll: 0,
         width: 92,
         height: 24,
+        phase: 0,
+        stream_buf: "",
+        req_path: req_path.clone(),
     }
 }
 
@@ -72,12 +82,21 @@ pub fn App.push_entry(mut s: App, text: str) {
     }
 }
 
+fn push_out(mut s: App, mut out: Vec<str>) {
+    let i: u64 = 0
+    while i < out.len() {
+        let l = out.get_cloned(i) ?? ""
+        s.push_entry(l)
+        i += 1
+    }
+}
+
 fn slash(mut s: App, cmd: str) -> i32 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if cmd == "/exit" || cmd == "/quit" {
         return 2
     }
     if cmd == "/help" {
-        s.push_entry(tui_help())
+        s.push_entry(help_text())
         return 1
     }
     if cmd == "/compact" {
@@ -143,32 +162,61 @@ fn slash(mut s: App, cmd: str) -> i32 needs { std.sys.Fs, std.sys.Process, std.s
     0
 }
 
-fn submit(mut s: App, raw: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let prompt = raw.trim().clone()
-    if prompt.is_empty() {
-        return
-    }
+fn request_call(mut s: App) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let out = Vec.new<str>()
+    let body = s.agent.next_body(mut out)
+    push_out(mut s, mut out)
+    s.phase = 1
+    s.status = "thinking..."
+    try { std.sys.write_text(s.req_path, body)? } catch { std.sys.IoError { .. } => {
+        s.phase = 0
+        s.status = "cannot write request file"
+    } }
+}
+
+fn start_turn(mut s: App, prompt: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     s.scroll = 0
+    s.stream_buf = ""
     s.push_entry("you> ${prompt}")
     s.agent.append_user(prompt)
-    s.status = "thinking..."
-    let out = Vec.new<str>()
-    let code = s.agent.run_turn(mut out)
-    let i: u64 = 0
-    while i < out.len() {
-        let l = out.get_cloned(i) ?? ""
-        s.push_entry(l)
-        i += 1
+    request_call(mut s)
+}
+
+fn handle_done(mut s: App, raw: str, error: str, prompt_tokens: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    s.phase = 0
+    if !error.is_empty() {
+        s.stream_buf = ""
+        s.push_entry("error: ${error}")
+        s.status = "error"
+        return
     }
-    if code == 0 {
+    s.agent.note_usage(prompt_tokens)
+    if !s.stream_buf.is_empty() {
+        let txt = s.stream_buf.clone()
+        s.push_entry(txt)
+        s.stream_buf = ""
+    }
+    let out = Vec.new<str>()
+    let code = s.agent.consume_raw(raw, mut out)
+    push_out(mut s, mut out)
+    if code == 2 {
+        s.status = "thinking..."
+        request_call(mut s)
+    } else if code == 0 {
         s.status = "ready"
     } else {
-        s.status = "turn failed ($code)"
+        s.status = "turn failed"
     }
 }
 
 fn draw(mut s: App, mut v: tui.View<Msg>) {
-    let total = s.transcript.len()
+    let slines = if s.stream_buf.is_empty() {
+        Vec.new<str>()
+    } else {
+        rin.util.wrap_lines(s.stream_buf, s.width)
+    }
+    let tlen = s.transcript.len()
+    let total = tlen + slines.len()
     let view_h: u64 = if s.height > 12 { s.height - 9 } else { 4 }
     let max_scroll = if total > view_h { total - view_h } else { 0 }
     let off = if s.scroll > max_scroll { max_scroll } else { s.scroll }
@@ -180,7 +228,11 @@ fn draw(mut s: App, mut v: tui.View<Msg>) {
         v.col(tui.Box { height: .Fill, clip: true }) { mut v =>
             let i = start
             while i < end {
-                let line = s.transcript.get_cloned(i) ?? ""
+                let line = if i < tlen {
+                    s.transcript.get_cloned(i) ?? ""
+                } else {
+                    slines.get_cloned(i - tlen) ?? ""
+                }
                 v.text(line)
                 i += 1
             }
@@ -190,10 +242,20 @@ fn draw(mut s: App, mut v: tui.View<Msg>) {
     }
 }
 
-fn update(mut s: App, msg: Msg) -> tui.Action {
-    match msg {
-        .Noop => .None
+fn update(mut s: App, msg: Msg) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if msg is .Ping {
+        return .None
     }
+    if msg is .Delta { text } {
+        s.stream_buf.push(text.clone())
+        s.status = "streaming..."
+        return .Redraw
+    }
+    if msg is .Done { raw, error, prompt_tokens } {
+        handle_done(mut s, raw, error, prompt_tokens)
+        return .Redraw
+    }
+    .None
 }
 
 fn on_event(mut s: App, ev: terminal.Event, bytes: [u8]) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
@@ -228,6 +290,13 @@ fn on_event(mut s: App, ev: terminal.Event, bytes: [u8]) -> tui.Action needs { s
             if act is .Submit {
                 let text = s.input.text()
                 let cmd = text.trim().clone()
+                if s.phase != 0 {
+                    if cmd == "/exit" || cmd == "/quit" {
+                        return .Quit
+                    }
+                    s.status = "busy — current turn is still running"
+                    return .Redraw
+                }
                 s.input.clear()
                 if cmd.is_empty() {
                     return .Redraw
@@ -237,7 +306,7 @@ fn on_event(mut s: App, ev: terminal.Event, bytes: [u8]) -> tui.Action needs { s
                     return .Quit
                 }
                 if rc == 0 {
-                    submit(mut s, cmd)
+                    start_turn(mut s, cmd)
                 }
                 return .Redraw
             } else if act is .Changed {
@@ -252,35 +321,65 @@ fn on_event(mut s: App, ev: terminal.Event, bytes: [u8]) -> tui.Action needs { s
     .None
 }
 
-pub fn run(mut agent: rin.agent.Agent) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
-    let config = tui.RunConfig { title: "Rin" }
-        let rt = tui.Runtime.new<Msg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
-        let wake = terminal.WakeChannel.open()
-        defer terminal.WakeChannel.close(move wake)
-        let inbox = std.sync.Channel.new<Msg>(16)
-        defer std.sync.Channel.release(inbox)
-        let app = rin.tui_app.App.new(agent)
-        app.push_entry("Rin ${rin.util.VERSION} — type a request, /help for commands.")
-        let n = app.agent.msgs.len()
-        if n > 1 {
-            app.push_entry("resumed session ${app.agent.session.id} ($n messages)")
+fn worker(move sink: std.sync.Sink<Msg>, waker: terminal.Waker, req_path: str, stop_path: str, tmp_path: str, prov: rin.provider.Provider) needs { std.sys.Fs, std.sys.Process, terminal.TermWakeSys, std.tasks.Tasks } {
+    loop {
+        let stop = try { std.sys.Fs.exists(stop_path)? } catch { std.sys.IoError { .. } => false }
+        if stop {
+            break
         }
-        let status = tui.run(
+        let body = rin.util.read_opt(req_path)
+        if !body.is_empty() && body.ends_with("}") {
+            try { std.sys.Fs.remove(req_path)? } catch { std.sys.IoError { .. } => {} }
+            let oc = prov.stream(body, tmp_path, { text => {
+                let _ = sink.try_send(Msg.Delta { text: text.clone() })
+                let _ = waker.wake()
+            } })
+            let dmsg = Msg.Done { raw: oc.raw_msg.clone(), error: oc.error.clone(), prompt_tokens: oc.prompt_tokens }
+            let _ = sink.try_send(dmsg)
+            let _ = waker.wake()
+        } else {
+            let dur = std.time.Duration { ns: 25_000_000 }
+            try { std.tasks.sleep(dur)? } catch { std.tasks.Cancelled { .. } => {} }
+        }
+    }
+    sink.release()
+}
+
+pub fn run(mut agent: rin.agent.Agent) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp_dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    let job_dir = "$tmp_dir/rin-tui-$pid"
+    try { std.sys.Fs.make_dir_all(job_dir)? } catch { std.sys.IoError { .. } => {} }
+    let req_path = "$job_dir/req.json"
+    let stop_path = "$job_dir/stop"
+    let curl_tmp = "$job_dir/curl-req.json"
+    let _ = try { std.sys.Fs.remove(stop_path)? } catch { std.sys.IoError { .. } => {} }
+    let _ = try { std.sys.Fs.remove(req_path)? } catch { std.sys.IoError { .. } => {} }
+    let prov = rin.provider.Provider.new(agent.provider.api_key.clone(), agent.provider.session_id.clone())
+    let config = tui.RunConfig { title: "Rin" }
+    let rt = tui.Runtime.new<Msg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(0)
+    defer std.sync.Channel.release(move inbox)
+    let waker = wake.waker()
+    let app = rin.tui.App.new(agent, req_path)
+    app.push_entry("Rin ${rin.util.VERSION} — type a request, /help for commands.")
+    let n = app.agent.msgs.len()
+    if n > 1 {
+        app.push_entry("resumed session ${app.agent.session.id} ($n messages)")
+    }
+    let status = scope {
+        let task = fork { worker(move inbox.sink(), waker, req_path, stop_path, curl_tmp, prov) }
+        let st = tui.run(
             mut rt, mut app, config, wake, inbox,
             { mut s, mut v => draw(mut s, mut v) },
             { mut s, move msg => update(mut s, msg) },
             { mut s, ev, b => on_event(mut s, ev, b) },
         )
+        try { std.sys.write_text(stop_path, "1")? } catch { std.sys.IoError { .. } => {} }
+        task.join_ok()
+        st
+    }
     if status == 0 { 0 } else { 1 }
-}
-
-test "tui app draws header and entries" {
-    let s = rin.session.Session.of("/tmp", "t")
-    let a = rin.agent.Agent.new("/work", "/home/u", "m", "k", s, 3, 100)
-    let app = rin.tui_app.App.new(a)
-    app.push_entry("hello tui")
-    let ta = tui.TestApp.new<Msg>(80, 20)
-    ta.draw { mut v => draw(mut app, mut v) }
-    assert ta.contains("hello tui")
-    assert ta.contains("Rin ${rin.util.VERSION}")
 }

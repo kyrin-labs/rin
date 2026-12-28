@@ -1,6 +1,6 @@
 namespace rin.agent
 
-/// The agent component: owns the conversation, model loop, tools and compaction.
+/// The agent component: owns the conversation, model loop, tools, tokenizer and compaction.
 pub struct Agent {
     pub cwd: str,
     pub home: str,
@@ -12,6 +12,8 @@ pub struct Agent {
     pub tools: rin.tools.Tools,
     pub memory: rin.memory.Memory,
     pub msgs: Vec<str>,
+    pub tokenizer: rin.tokenizer.Tokenizer,
+    pub last_est_raw: u64,
 }
 
 pub fn Agent.new(cwd: str, home: str, model: str, api_key: str, session: rin.session.Session, max_steps: u64, compact_at: u64) -> Agent {
@@ -29,6 +31,8 @@ pub fn Agent.new(cwd: str, home: str, model: str, api_key: str, session: rin.ses
         tools: tools,
         memory: mem,
         msgs: Vec.new<str>(),
+        tokenizer: rin.tokenizer.Tokenizer.new(),
+        last_est_raw: 0,
     }
 }
 
@@ -97,6 +101,7 @@ pub fn Agent.reset(mut a: Agent) needs { std.sys.Fs } {
     let sys = "{\"role\":\"system\",\"content\":\"${rin.util.json_escape(a.system_prompt())}\"}"
     a.msgs.push(move sys)
     let _ = a.session.save(a.msgs)
+    a.last_est_raw = 0
 }
 
 pub fn Agent.append_user(mut a: Agent, prompt: str) needs { std.sys.Fs } {
@@ -121,8 +126,31 @@ pub fn Agent.build_body(a: Agent) -> str {
     }
     b.push_str("],\"tools\":")
     b.push_str(rin.tools.Tools.specs())
-    b.push_str(",\"tool_choice\":\"auto\",\"stream\":false}")
+    b.push_str(",\"tool_choice\":\"auto\",\"stream\":true,\"stream_options\":{\"include_usage\":true}}")
     b.to_str() ?? ""
+}
+
+pub fn Agent.over_budget(a: Agent) -> bool {
+    let tools_json = rin.tools.Tools.specs()
+    a.tokenizer.count_request(a.msgs, tools_json) > a.compact_at
+}
+
+pub fn Agent.note_usage(mut a: Agent, actual_prompt_tokens: u64) {
+    if actual_prompt_tokens > 0 && a.last_est_raw > 0 {
+        a.tokenizer.calibrate(actual_prompt_tokens, a.last_est_raw)
+    }
+}
+
+/// Compact if needed, record the raw heuristic for calibration, and return the request body.
+pub fn Agent.next_body(mut a: Agent, mut out: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if a.over_budget() {
+        let removed = a.compact()
+        if removed > 0 {
+            out.push(move "[compacted $removed old messages into a summary]")
+        }
+    }
+    a.last_est_raw = rin.tokenizer.raw_request(a.msgs, rin.tools.Tools.specs())
+    a.build_body()
 }
 
 pub fn Agent.compact(mut a: Agent) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
@@ -156,7 +184,8 @@ pub fn Agent.compact(mut a: Agent) -> u64 needs { std.sys.Fs, std.sys.Process, s
     let transcript = tr.to_str() ?? ""
     ctx.push(move "{\"role\":\"user\",\"content\":\"${rin.util.json_escape(transcript)}\"}")
     let body = build_body_plain(a.model, ctx)
-    let resp = a.provider.post(body)
+    let prov = rin.provider.Provider.new(a.provider.api_key.clone(), a.provider.session_id.clone())
+    let resp = prov.post(body)
     if resp.is_empty() {
         return 0
     }
@@ -183,82 +212,87 @@ pub fn Agent.compact(mut a: Agent) -> u64 needs { std.sys.Fs, std.sys.Process, s
         a.msgs.push(move m3)
         z += 1
     }
-    a.session.save(a.msgs)
+    let _ = a.session.save(a.msgs)
+    a.last_est_raw = rin.tokenizer.raw_request(a.msgs, rin.tools.Tools.specs())
     keep - 1
 }
 
-pub fn Agent.run_turn(mut a: Agent, mut out: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+/// Append one assistant message (raw JSON) and run its tool calls.
+/// Returns 0 = turn done, 1 = error, 2 = tools ran, caller should request another completion.
+pub fn Agent.consume_raw(mut a: Agent, rawmsg: str, mut out: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let c = std.json.Cursor.new(std.bytes.of_str(rawmsg))
+    let ids = Vec.new<str>()
+    let names = Vec.new<str>()
+    let args_list = Vec.new<str>()
+    if rin.util.opt_field(c, "tool_calls") is .Some(arr0) {
+        let arr = arr0
+        let mut_it = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+        while mut_it is .Some(tc) {
+            let id = rin.util.str_field(tc, "id")
+            if rin.util.opt_field(tc, "function") is .Some(f) {
+                let tname = rin.util.str_field(f, "name")
+                let targs = rin.util.str_field(f, "arguments")
+                if !tname.is_empty() {
+                    ids.push(move id.clone())
+                    names.push(move tname)
+                    args_list.push(move targs)
+                }
+            }
+            mut_it = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+        }
+    }
+    let raw_keep = rawmsg.clone()
+    a.msgs.push(move raw_keep)
+    let _ = a.session.append(rawmsg)
+    if names.len() == 0 {
+        return 0
+    }
+    let i: u64 = 0
+    while i < names.len() {
+        let id = ids.get_cloned(i) ?? ""
+        let tname = names.get_cloned(i) ?? ""
+        let targs = args_list.get_cloned(i) ?? ""
+        out.push(move "[tool] $tname")
+        let result = a.tools.run(tname, targs)
+        let tool_msg = "{\"role\":\"tool\",\"tool_call_id\":\"${rin.util.json_escape(id)}\",\"content\":\"${rin.util.json_escape(result)}\"}"
+        let tool_keep = tool_msg.clone()
+        a.msgs.push(move tool_msg)
+        let _ = a.session.append(tool_keep)
+        i += 1
+    }
+    2
+}
+
+pub fn Agent.run_turn(mut a: Agent, mut out: Vec<str>, echo: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
     let step: u64 = 0
     while step < a.max_steps {
-        if rin.util.estimate_tokens(a.msgs) > a.compact_at {
-            let removed = a.compact()
-            if removed > 0 {
-                out.push(move "[compacted $removed old messages into a summary]")
+        let body = a.next_body(mut out)
+        let prov = rin.provider.Provider.new(a.provider.api_key.clone(), a.provider.session_id.clone())
+        let tmp = rin.provider.tmp_path()
+        let oc = prov.stream(body, tmp, { text => if echo { try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => {} } } })
+        if !oc.ok {
+            out.push(move "error: ${oc.error}")
+            return 1
+        }
+        a.note_usage(oc.prompt_tokens)
+        if !oc.content.is_empty() {
+            if echo {
+                try { std.sys.Stdio.write_out("\n")? } catch { std.sys.IoError { .. } => {} }
+            } else {
+                let c = oc.content.clone()
+                out.push(move c)
             }
         }
-        let body = a.build_body()
-        let resp = a.provider.post(body)
-        if resp.is_empty() {
-            out.push(move "error: empty response from provider")
-            return 1
-        }
-        let e = rin.util.api_error(resp)
-        if !e.is_empty() {
-            out.push(move "error: API: $e")
-            return 1
-        }
-        let root = std.json.Cursor.new(std.bytes.of_str(resp))
-        let choice = try { root.field("choices")?.index(0)? } catch { std.json.Bad { .. } => {
-            out.push(move "error: unexpected response from provider")
-            return 1
-        } }
-        let msg = try { choice.field("message")? } catch { std.json.Bad { .. } => {
-            out.push(move "error: response has no message")
-            return 1
-        } }
-        let rawmsg = try { std.text.from_utf8_slice(msg.raw()?)? } catch { std.json.Bad { .. } => "", std.Malformed { .. } => "" }
-        if rawmsg.is_empty() {
-            out.push(move "error: cannot read message")
-            return 1
-        }
-        let raw_keep = rawmsg.clone()
-        a.msgs.push(move rawmsg)
-        a.session.append(raw_keep)
-        let content = rin.util.str_field(msg, "content")
-        if !content.is_empty() {
-            out.push(move content)
-        }
-        let tcs = rin.util.opt_field(msg, "tool_calls")
-        if tcs is .Some(orig) {
-            let arr = orig
-            let mut_it = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
-            while mut_it is .Some(tc) {
-                let id = rin.util.str_field(tc, "id")
-                let func = rin.util.opt_field(tc, "function")
-                if func is .Some(f) {
-                    let tname = rin.util.str_field(f, "name")
-                    let targs = rin.util.str_field(f, "arguments")
-                    out.push(move "[tool] $tname")
-                    let result = a.tools.run(tname, targs)
-                    let tool_msg = "{\"role\":\"tool\",\"tool_call_id\":\"${rin.util.json_escape(id)}\",\"content\":\"${rin.util.json_escape(result)}\"}"
-                    let tool_keep = tool_msg.clone()
-                    a.msgs.push(move tool_msg)
-                    a.session.append(tool_keep)
-                }
-                mut_it = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
-            }
+        let more = a.consume_raw(oc.raw_msg, mut out)
+        if more == 2 {
             step += 1
-        } else {
-            return 0
+            continue
         }
+        if more == 1 {
+            return 1
+        }
+        return 0
     }
     out.push(move "error: max steps reached (${a.max_steps})")
     1
-}
-
-test "system prompt includes cwd and empty memory marker" {
-    let s = rin.session.Session.of("/tmp", "t")
-    let a = rin.agent.Agent.new("/work", "/home/u", "m", "k", s, 3, 100)
-    assert a.model == "m"
-    assert a.max_steps == 3
 }

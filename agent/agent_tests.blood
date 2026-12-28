@@ -1,0 +1,27 @@
+namespace rin.agent
+
+test "agent new keeps config and starts empty" {
+    let s = rin.session.Session.of("/tmp", "t")
+    let a = rin.agent.Agent.new("/work", "/home/u", "m", "k", s, 3, 100)
+    assert a.model == "m"
+    assert a.max_steps == 3
+    assert a.msgs.len() == 0
+}
+
+test "note_usage calibrates the tokenizer" {
+    let s = rin.session.Session.of("/tmp", "t")
+    let a = rin.agent.Agent.new("/work", "/home/u", "m", "k", s, 3, 100)
+    a.last_est_raw = 50
+    a.note_usage(120)
+    assert a.tokenizer.num == 120
+    assert a.tokenizer.den == 50
+}
+
+test "build_body requests streaming with usage" {
+    let s = rin.session.Session.of("/tmp", "t")
+    let a = rin.agent.Agent.new("/work", "/home/u", "m", "k", s, 3, 100)
+    let body = a.build_body()
+    assert body.contains("\"stream\":true")
+    assert body.contains("include_usage")
+    assert body.contains("\"name\":\"bash\"")
+}

@@ -1,0 +1,195 @@
+namespace rin.provider
+
+/// OpenCode Go provider: streaming SSE over curl, one chat endpoint + one models endpoint.
+pub struct Provider {
+    pub api_key: str,
+    pub session_id: str,
+    pub client: str,
+}
+
+pub struct StreamOutcome {
+    pub ok: bool,
+    pub error: str,
+    pub raw_msg: str,
+    pub content: str,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+pub fn Provider.new(api_key: str, session_id: str) -> Provider {
+    Provider { api_key: api_key.clone(), session_id: session_id.clone(), client: "rin" }
+}
+
+fn failed(msg: str) -> StreamOutcome {
+    StreamOutcome { ok: false, error: msg.clone(), raw_msg: "", content: "", prompt_tokens: 0, completion_tokens: 0 }
+}
+
+pub fn tmp_path() -> str needs { std.sys.Env, std.sys.Process } {
+    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    "$dir/rin-req-$pid.json"
+}
+
+fn auth_args(p: Provider) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push(move "-sS")
+    args.push(move "--max-time")
+    args.push(move "600")
+    args.push(move "-H")
+    args.push(move "Content-Type: application/json")
+    args.push(move "-H")
+    args.push(move "Authorization: Bearer ${p.api_key}")
+    args.push(move "-H")
+    args.push(move "x-opencode-session: ${p.session_id}")
+    args.push(move "-H")
+    args.push(move "x-opencode-client: ${p.client}")
+    args
+}
+
+/// Non-streaming POST (used for compaction summaries). Returns the raw response body.
+pub fn Provider.post(p: Provider, body: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let tmp = tmp_path()
+    try { std.sys.write_text(tmp, body)? } catch { std.sys.IoError { .. } => {
+        return ""
+    } }
+    let args = auth_args(p)
+    args.push(move "--data-binary")
+    args.push(move "@$tmp")
+    args.push(move rin.util.CHAT_URL)
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let out = try { std.sys.run_bytes(cmd, 16_000_000)? } catch { std.sys.IoError { .. } => {
+        try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => {} }
+        return ""
+    } }
+    try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => {} }
+    std.text.from_utf8(out.stdout) ?? ""
+}
+
+pub fn Provider.models_json(p: Provider) -> str needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: ["-sS", "--max-time", "60", "-H", "Authorization: Bearer ${p.api_key}", rin.util.MODELS_URL],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let out = try { std.sys.run_bytes(cmd, 8_000_000)? } catch { std.sys.IoError { .. } => {
+        return ""
+    } }
+    std.text.from_utf8(out.stdout) ?? ""
+}
+
+fn consume_line(line: str, mut acc: rin.stream.Accum, mut raw_other: std.bytes.Bytes, on_delta: str -> ()) {
+    let l = line.trim()
+    if l.is_empty() {
+        return
+    }
+    if l.starts_with("data:") {
+        let d = acc.feed_line(l)
+        if !d.is_empty() {
+            on_delta(d)
+        }
+    } else if !l.starts_with("event:") && !l.starts_with(":") && !acc.saw_sse {
+        raw_other.push_str(l)
+    }
+}
+
+fn close_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    try { let _ = child.close()? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn append_bytes(mut dst: std.bytes.Bytes, src: std.bytes.Bytes) {
+    dst.push_bytes(src.view_of())
+}
+
+/// Streaming POST: calls `on_delta` with each content delta as it arrives, assembles the
+/// assistant message (content + tool_calls) and returns provider usage numbers.
+pub fn Provider.stream(p: Provider, body: str, tmp: str, on_delta: str -> ()) -> StreamOutcome needs { std.sys.Fs, std.sys.Process } {
+
+    try { std.sys.write_text(tmp, body)? } catch { std.sys.IoError { .. } => {
+        return failed("cannot write request to $tmp")
+    } }
+    let args = auth_args(p)
+    args.push(move "-N")
+    args.push(move "--data-binary")
+    args.push(move "@$tmp")
+    args.push(move rin.util.CHAT_URL)
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { std.sys.IoError { .. } => {
+        try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => {} }
+        return failed("cannot start curl")
+    } }
+    let acc = rin.stream.Accum.new()
+    let line = std.bytes.Bytes.new()
+    let raw_other = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = try { child.read_stdout_some(mut chunk)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 {
+            break
+        }
+        let v = chunk.view_of()
+        let i: u64 = 0
+        while i < v.len() {
+            let b = v[i]
+            if b == 10 {
+                consume_line(line.to_str() ?? "", mut acc, mut raw_other, on_delta)
+                line.clear()
+            } else if b != 13 {
+                line.push_byte(b)
+            }
+            i += 1
+        }
+    }
+    if line.len() > 0 {
+        consume_line(line.to_str() ?? "", mut acc, mut raw_other, on_delta)
+    }
+    loop {
+        let eb = std.bytes.Bytes.new()
+        let en = try { child.read_stderr_some(mut eb)? } catch { std.sys.IoError { .. } => 0 }
+        if en == 0 {
+            break
+        }
+        append_bytes(mut raw_other, eb)
+    }
+    close_child(move child)
+    try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => {} }
+    let other = raw_other.to_str() ?? ""
+    if !acc.error.is_empty() {
+        return failed(acc.error.clone())
+    }
+    if !acc.saw_sse {
+        let msg = rin.util.api_error(other)
+        if !msg.is_empty() {
+            return failed(msg)
+        }
+        if other.is_empty() {
+            return failed("empty response from provider")
+        }
+        return failed("provider error: $other")
+    }
+    let raw_msg = acc.raw_message()
+    StreamOutcome {
+        ok: true,
+        error: "",
+        raw_msg: raw_msg,
+        content: acc.content.clone(),
+        prompt_tokens: acc.prompt_tokens,
+        completion_tokens: acc.completion_tokens,
+    }
+}

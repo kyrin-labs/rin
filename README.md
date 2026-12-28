@@ -1,25 +1,24 @@
 # Rin Agent
 
 A coding agent CLI written in [Blood](https://blood-lang.org) — one binary, a full-screen TUI
-(like Claude Code / pi), five tools (`bash`, `read`, `write`, `edit`, `memory`), **no permission
-gates**, and a single provider for now: **OpenCode Go**. Sessions persist to disk, project memory is
-loaded automatically, and long conversations are compacted into a summary.
-
-> Status: prototype (MVP). Chat Completions over `curl`, non-streaming.
+(like Claude Code / pi) with **token streaming**, five tools (`bash`, `read`, `write`, `edit`,
+`memory`), **no permission gates**, and a single provider: **OpenCode Go**. Sessions persist to
+disk, project memory is loaded automatically, and long conversations are compacted using a
+calibrated tokenizer.
 
 ## Provider (copied from AtlasR)
 
 | what | value |
 |---|---|
 | base URL | `https://opencode.ai/inference/go` |
-| chat completions | `https://opencode.ai/inference/go/v1/chat/completions` |
+| chat completions | `https://opencode.ai/inference/go/v1/chat/completions` (SSE stream) |
 | models list | `https://opencode.ai/inference/go/v1/models` |
 | auth | `Authorization: Bearer $OPENCODE_GO_API_KEY` |
 | headers | `x-opencode-session: <session-id>`, `x-opencode-client: rin` |
 | default model | `deepseek-v4.1-flash` (override with `--model` or `RIN_MODEL`) |
 
 The key is read from `OPENCODE_GO_API_KEY` (or `RIN_API_KEY`); if neither is set, Rin falls back to
-`~/.atlasr/opencode_go.key`. `rin models` prints the raw `/models` JSON.
+`~/.atlasr/opencode_go.key`.
 
 ## Build
 
@@ -40,72 +39,88 @@ blood build -o rin
 export OPENCODE_GO_API_KEY=...        # or rely on ~/.atlasr/opencode_go.key
 
 rin                                    # full-screen TUI (default)
-rin --plain                            # line-mode REPL (pipe-friendly)
-rin "list the files in this repo"      # one-shot; session is saved
+rin --plain                            # line-mode REPL (pipe-friendly, streams to stdout)
+rin "list the files in this repo"      # one-shot; streams to stdout and saves the session
 rin -c                                 # resume the most recent session (TUI)
 rin --session s-...                    # resume a specific session
 rin sessions                           # list saved sessions
 rin --model kimi-k3.1-pro
 rin --cwd ~/some/repo
+rin --compact-at 8000                  # lower the compaction threshold (tokens)
 rin models
 rin --help
 ```
 
 ### TUI
 
-Full-screen terminal UI (alternate screen): header shows version, model and session id; the
-transcript scrolls with PgUp/PgDn; the input box sits at the bottom; status + key hints on the last
-line. Type a request and press Enter. Commands: `/help`, `/exit`, `/quit`, `/model <id>`,
-`/compact`, `/sessions`, `/new`, `/memory`, `/note <text>`. Ctrl+C quits.
+Full-screen terminal UI: header (version · model · session), transcript scroll (PgUp/PgDn),
+input box at the bottom, status + hints on the last line. Responses **stream live** while the
+model writes; a background worker task reads the SSE stream and wakes the UI. Enter sends.
+Commands: `/help`, `/exit`, `/quit`, `/model <id>`, `/compact`, `/sessions`, `/new`, `/memory`,
+`/note <text>`. Ctrl+C quits. Typing is blocked with a `busy` status while a turn is running.
 
-### Sessions
+### Sessions & memory
 
-- Every run writes messages as JSONL to `~/.rin/sessions/<id>.jsonl`; the newest id is kept in
-  `~/.rin/last_session`.
-- `rin -c` resumes the last session; `rin --session <id>` resumes a specific one; the TUI shows
-  `resumed session … (N messages)`.
-- The session id doubles as the `x-opencode-session` header for the provider.
+- Messages are JSONL at `~/.rin/sessions/<id>.jsonl`; newest id in `~/.rin/last_session`.
+- `rin -c` / `rin --session <id>` resume; the TUI shows `resumed session … (N messages)`.
+- `./RIN.md` and `~/.rin/RIN.md` are loaded into the system prompt; `memory` tool or `/note`
+  append notes; `/memory` prints them.
 
-### Memory
+### Streaming
 
-- `./RIN.md` (project) and `~/.rin/RIN.md` (global) are loaded into the system prompt automatically.
-- The model can call the `memory` tool to append a durable note to `./RIN.md`; `/note <text>`
-  appends a bullet; `/memory` shows what is loaded.
+- Requests use `stream: true` with `stream_options: {"include_usage": true}`; the provider sends
+  SSE `data:` chunks.
+- `rin.stream.Accum` reassembles content deltas and streamed `tool_calls` fragments into the final
+  assistant message, and reads `usage.prompt_tokens` / `completion_tokens` when present.
+- CLI modes echo tokens to stdout as they arrive; the TUI appends them to the transcript through
+  `Msg.Delta` and redraws.
+- Compaction summaries use a non-streaming request (no need to stream them).
 
-### Compaction
+### Tokenizer & compaction
 
-- Before each model call Rin estimates history size (`chars / 4`). Above `--compact-at`
-  (default `100000`, env `RIN_COMPACT_AT`) older messages are summarized by the model into one
-  `[Earlier conversation summary]` message; the current turn is kept verbatim so tool-call/tool-result
-  pairs stay valid. `/compact` runs it manually; the session file is rewritten.
+- `rin.tokenizer.Tokenizer` counts tokens for `msgs + tools`: a BPE-style heuristic over the raw
+  JSON (word pieces, punctuation, digit runs, UTF-8 widths for Thai/CJK, 3 tokens per emoji) plus
+  4 framing tokens per message.
+- After every streamed reply it **calibrates** the ratio with the real `usage.prompt_tokens`
+  (`Tokenizer.calibrate(actual, estimated_raw)`); the next request is estimated with that ratio.
+- Before each model call, if the calibrated estimate exceeds `--compact-at` (default `100000`,
+  env `RIN_COMPACT_AT`), older messages (before the latest `role:"user"`) are summarized by the
+  model into one `[Earlier conversation summary]` message; the current turn is kept verbatim so
+  tool-call/tool-result pairs stay valid. `/compact` runs it manually; the session file is
+  rewritten.
 
-## Components (OOP layout)
+## Layout (follows `blood guide style`)
 
-Blood has no classes, so each component is a `struct` with methods in its own file/namespace:
+One package `rin`; each component is a folder whose files share `namespace rin.<folder>`, with
+sibling `*_tests.blood` files (excluded from builds) holding the tests:
 
-| file | namespace | component |
-|---|---|---|
-| `main.blood` | `rin` | CLI entry, flags, `--plain` REPL, one-shot |
-| `tui_app.blood` | `rin.tui_app` | `App` — draw / update / on_event, slash commands, TUI runtime |
-| `agent.blood` | `rin.agent` | `Agent` — conversation, model loop, compaction, system prompt |
-| `provider.blood` | `rin.provider` | `Provider` — OpenCode Go chat/models over curl |
-| `tools.blood` | `rin.tools` | `Tools` — specs + run for bash/read/write/edit/memory |
-| `session.blood` | `rin.session` | `Session` — JSONL save/load/list/mark-last |
-| `memory.blood` | `rin.memory` | `Memory` — RIN.md load/append |
-| `util.blood` | `rin.util` | JSON helpers, path/text helpers, wrapping, version constants |
+```
+package.blood, package.lock      manifest + pinned deps
+main.blood                       namespace rin — entry, flags, mode dispatch
+cli/repl.blood                   rin.cli — usage text, plain REPL, env/key/cwd helpers
+tui/app.blood                    rin.tui — App state, draw/update/on_event, SSE worker task
+agent/agent.blood                rin.agent — Agent: loop, system prompt, compaction
+provider/provider.blood          rin.provider — Provider: curl SSE stream, models, non-stream post
+stream/accum.blood               rin.stream — SSE Accum: deltas + tool_call fragments + usage
+tokenizer/tokenizer.blood        rin.tokenizer — Tokenizer: heuristic count + calibration
+tools/tools.blood                rin.tools — Tools: specs + run for the five tools
+session/session.blood            rin.session — Session: JSONL save/load/list/mark-last
+memory/memory.blood              rin.memory — Memory: RIN.md load/append
+util/util.blood                  rin.util — JSON/path/text helpers, wrapping, constants
+*/`*_tests.blood`                unit tests (util, memory, tools, stream, tokenizer, agent, tui)
+```
 
 ## Tests
 
 ```bash
-blood test      # 13 tests (util/memory/tools/tui), needs Clang for the TUI test
-blood test --engine vm   # pure tests only
+blood test          # 21 tests (needs Clang for the TUI TestApp test)
+blood test --engine vm   # pure tests only (no TUI/host)
 ```
 
 ## Known limits (MVP)
 
-- non-streaming output; the TUI blocks while a turn is running
+- the tokenizer is a calibrated heuristic, not the model's exact vocabulary (no offline vocab)
 - one provider (OpenCode Go); key lookup falls back to AtlasR's key file
-- no tokenizer: compaction uses a `chars / 4` estimate
 - no git/worktree/tombstone features yet
 - `edit` replaces all occurrences and is not fuzzy
 - HTTP goes through the `curl` binary (avoids Blood's unaudited TLS stack)

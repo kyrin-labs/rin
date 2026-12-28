@@ -1,0 +1,14 @@
+namespace rin.tui
+
+test "draw shows header, entries and streamed buffer" {
+    let s = rin.session.Session.of("/tmp", "t")
+    let a = rin.agent.Agent.new("/work", "/home/u", "m", "k", s, 3, 100)
+    let app = rin.tui.App.new(a, "/tmp/req.json")
+    app.push_entry("hello tui")
+    app.stream_buf = "streamed words"
+    let ta = tui.TestApp.new<Msg>(80, 20)
+    ta.draw { mut v => draw(mut app, mut v) }
+    assert ta.contains("hello tui")
+    assert ta.contains("streamed words")
+    assert ta.contains("Rin ${rin.util.VERSION}")
+}

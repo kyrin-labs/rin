@@ -1,0 +1,161 @@
+namespace rin.stream
+
+/// Accumulates SSE `data:` lines from a streamed chat completion into a final assistant
+/// message (content + assembled tool_calls) and provider usage numbers.
+pub struct Accum {
+    pub content: str,
+    pub ids: Vec<str>,
+    pub names: Vec<str>,
+    pub args: Vec<str>,
+    pub saw_sse: bool,
+    pub done: bool,
+    pub finish_reason: str,
+    pub error: str,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+pub fn Accum.new() -> Accum {
+    Accum {
+        content: "",
+        ids: Vec.new<str>(),
+        names: Vec.new<str>(),
+        args: Vec.new<str>(),
+        saw_sse: false,
+        done: false,
+        finish_reason: "",
+        error: "",
+        prompt_tokens: 0,
+        completion_tokens: 0,
+    }
+}
+
+fn ensure(mut a: Accum, idx: u64) {
+    while a.ids.len() <= idx {
+        a.ids.push(move "")
+        a.names.push(move "")
+        a.args.push(move "")
+    }
+}
+
+/// Feed one raw line starting with "data:". Returns content delta text.
+pub fn Accum.feed_line(mut a: Accum, line: str) -> str {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("data:") {
+        return ""
+    }
+    a.saw_sse = true
+    let payload = trimmed.replace("data:", "").trim().clone()
+    feed_data(mut a, payload)
+}
+
+fn feed_data(mut a: Accum, payload: str) -> str {
+    if payload == "[DONE]" || payload.is_empty() {
+        a.done = true
+        return ""
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(payload))
+    if rin.util.opt_field(c, "error") is .Some(err) {
+        let m = rin.util.str_field(err, "message")
+        if !m.is_empty() {
+            a.error = m.clone()
+        }
+        return ""
+    }
+    if rin.util.opt_field(c, "usage") is .Some(u) {
+        let pt = rin.util.u64_field(u, "prompt_tokens")
+        let ct = rin.util.u64_field(u, "completion_tokens")
+        if pt > 0 {
+            a.prompt_tokens = pt
+        }
+        if ct > 0 {
+            a.completion_tokens = ct
+        }
+    }
+    let choice = try { c.field("choices")?.index(0)? } catch { std.json.Bad { .. } => {
+        return ""
+    } }
+    let fr = rin.util.str_field(choice, "finish_reason")
+    if !fr.is_empty() {
+        a.finish_reason = fr.clone()
+    }
+    let delta_opt = rin.util.opt_field(choice, "delta")
+    if delta_opt is .None {
+        return ""
+    }
+    let delta = delta_opt.unwrap_or(c)
+    let txt = rin.util.str_field(delta, "content")
+    if !txt.is_empty() {
+        a.content.push(txt.clone())
+    }
+    if rin.util.opt_field(delta, "tool_calls") is .Some(arr0) {
+        let arr = arr0
+        let mut_it = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+        while mut_it is .Some(tc) {
+            let idx = rin.util.u64_field(tc, "index")
+            ensure(mut a, idx)
+            let id = rin.util.str_field(tc, "id")
+            if !id.is_empty() {
+                a.ids[idx] = id.clone()
+            }
+            if rin.util.opt_field(tc, "function") is .Some(f) {
+                let name = rin.util.str_field(f, "name")
+                if !name.is_empty() {
+                    a.names[idx] = name.clone()
+                }
+                let args = rin.util.str_field(f, "arguments")
+                if !args.is_empty() {
+                    a.args[idx].push(args.clone())
+                }
+            }
+            mut_it = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+        }
+    }
+    txt
+}
+
+pub fn Accum.has_tools(a: Accum) -> bool {
+    let i: u64 = 0
+    while i < a.names.len() {
+        let n = a.names.get_cloned(i) ?? ""
+        if !n.is_empty() {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The assembled assistant message as a JSON object string, ready for `messages`.
+pub fn Accum.raw_message(a: Accum) -> str {
+    let b = std.bytes.Bytes.new()
+    if !a.has_tools() {
+        b.push_str("{\"role\":\"assistant\",\"content\":\"${rin.util.json_escape(a.content)}\"}")
+        return b.to_str() ?? ""
+    }
+    b.push_str("{\"role\":\"assistant\",\"content\":")
+    if a.content.is_empty() {
+        b.push_str("null")
+    } else {
+        b.push_str("\"${rin.util.json_escape(a.content)}\"")
+    }
+    b.push_str(",\"tool_calls\":[")
+    let i: u64 = 0
+    let first = true
+    while i < a.names.len() {
+        let n = a.names.get_cloned(i) ?? ""
+        if !n.is_empty() {
+            if !first {
+                b.push_str(",")
+            }
+            first = false
+            let raw_id = a.ids.get_cloned(i) ?? ""
+            let id = if raw_id.is_empty() { "call_$i" } else { raw_id.clone() }
+            let ar = a.args.get_cloned(i) ?? ""
+            b.push_str("{\"id\":\"${rin.util.json_escape(id)}\",\"type\":\"function\",\"function\":{\"name\":\"${rin.util.json_escape(n)}\",\"arguments\":\"${rin.util.json_escape(ar)}\"}}")
+        }
+        i += 1
+    }
+    b.push_str("]}")
+    b.to_str() ?? ""
+}

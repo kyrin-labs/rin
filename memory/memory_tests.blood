@@ -1,0 +1,7 @@
+test "memory paths" {
+    let m = rin.memory.Memory.new("/work", "/home/u")
+    assert m.project_path() == "/work/RIN.md"
+    assert m.global_path() == "/home/u/.rin/RIN.md"
+    let m2 = rin.memory.Memory.new(".", "/home/u")
+    assert m2.project_path() == "RIN.md"
+}

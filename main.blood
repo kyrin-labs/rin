@@ -1,220 +1,10 @@
 namespace rin
 
-fn usage() -> str {
-    """
-rin — coding agent (Blood, OpenCode Go)
-
-USAGE
-  rin                          interactive TUI (saved session, memory, compaction)
-  rin --plain                  line-mode REPL instead of the TUI (pipe-friendly)
-  rin "PROMPT"                 one-shot task in the current directory
-  rin -p "PROMPT"              same, explicit flag
-  rin -c, --continue           resume the most recent session
-  rin --session <ID>           resume a specific session
-  rin sessions                 list saved sessions
-  rin models                   list models from OpenCode Go (raw JSON)
-  rin --version                print version
-
-OPTIONS
-  -m, --model <ID>             model id (default: deepseek-v4.1-flash; env RIN_MODEL)
-  --cwd <DIR>                  working directory (default: current directory)
-  --max-steps <N>              tool-loop limit per turn (default: 30)
-  --compact-at <TOKENS>        compact history above this estimate (default: 100000; env RIN_COMPACT_AT)
-  -h, --help                   this help
-
-ENV
-  OPENCODE_GO_API_KEY          API key (required; falls back to ~/.atlasr/opencode_go.key)
-  RIN_MODEL                    default model id
-  RIN_COMPACT_AT               compaction threshold (estimated tokens)
-
-SESSION & MEMORY
-  Sessions: ~/.rin/sessions/<id>.jsonl   (resume with -c or --session)
-  Memory:   ./RIN.md and ~/.rin/RIN.md   (loaded into the system prompt; memory tool or /note)
-"""
-}
-
-fn plain_help() -> str {
-    """
-Commands:
-  /help              show this help
-  /exit  /quit       leave Rin
-  /model <id>        switch model for the next turns
-  /compact           summarize older messages now
-  /sessions          list saved sessions
-  /new               reset the conversation context
-  /memory            show loaded memory (RIN.md files)
-  /note <text>       append a note to ./RIN.md
-"""
-}
-
-fn home_dir() -> str needs { std.sys.Env } {
-    std.sys.Env.var("HOME") ?? "."
-}
-
-fn api_key(home: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("OPENCODE_GO_API_KEY") is .Some(k) {
-        let t = k.trim()
-        if !t.is_empty() {
-            return .Some(t.clone())
-        }
-    }
-    if std.sys.Env.var("RIN_API_KEY") is .Some(k) {
-        let t = k.trim()
-        if !t.is_empty() {
-            return .Some(t.clone())
-        }
-    }
-    let txt = rin.util.read_opt("${home}/.atlasr/opencode_go.key")
-    let t = txt.trim()
-    if t.is_empty() { .None } else { .Some(t.clone()) }
-}
-
-fn current_dir() -> str needs { std.sys.Process, std.sys.Env } {
-    let cmd = std.sys.shell_command("pwd")
-    let out = try { std.sys.run_bytes(cmd, 4096)? } catch { std.sys.IoError { .. } => {
-        return "."
-    } }
-    let s = std.text.from_utf8(out.stdout) ?? "."
-    let t = s.trim()
-    if t.is_empty() { "." } else { t.clone() }
-}
-
-fn read_line(mut pending: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
-    loop {
-        let v = pending.view_of()
-        let stop: u64 = v.len()
-        let nl: u64 = 0
-        let i: u64 = 0
-        while i < stop {
-            if v[i] == 10 {
-                nl = i
-                break
-            }
-            i += 1
-        }
-        if nl > 0 || (stop > 0 && v[0] == 10) {
-            let line_len = if stop > 0 && v[0] == 10 { 0 } else { nl }
-            let line = pending.to_str_range(0, line_len) ?? ""
-            let rest = pending.to_str_range(line_len + 1, pending.len()) ?? ""
-            pending.clear()
-            pending.push_str(rest)
-            return .Some(line)
-        }
-        let chunk = std.bytes.Bytes.new()
-        let got = try { std.sys.Stdio.read_in(mut chunk)? } catch { std.sys.IoError { .. } => 0 }
-        if got == 0 {
-            if pending.len() == 0 {
-                return .None
-            }
-            let last = pending.to_str() ?? ""
-            pending.clear()
-            return .Some(last)
-        }
-        pending.push_bytes(chunk.view_of())
-    }
-}
-
-fn run_plain_repl(mut a: rin.agent.Agent) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("rin ${rin.util.VERSION} · model ${a.model} · session ${a.session.id}\n")?
-    std.sys.Stdio.write_out("cwd ${a.cwd} · /help for commands · /exit to leave\n")?
-    let pending = std.bytes.Bytes.new()
-    loop {
-        std.sys.Stdio.write_out("rin> ")?
-        let line_opt = read_line(mut pending)
-        if line_opt is .None {
-            std.sys.Stdio.write_out("\n")?
-            break
-        }
-        let line_raw = line_opt.unwrap_or("")
-        let t = line_raw.trim()
-        if t.is_empty() {
-            continue
-        }
-        if t == "/exit" || t == "/quit" {
-            break
-        }
-        if t == "/help" {
-            std.sys.Stdio.write_out(plain_help())?
-            continue
-        }
-        if t == "/compact" {
-            let removed = a.compact()
-            if removed > 0 {
-                std.sys.Stdio.write_out("compacted $removed old messages into a summary\n")?
-            } else {
-                std.sys.Stdio.write_out("nothing to compact\n")?
-            }
-            continue
-        }
-        if t == "/new" {
-            a.reset()
-            std.sys.Stdio.write_out("new conversation context started\n")?
-            continue
-        }
-        if t == "/sessions" {
-            let ids = rin.session.ids(a.home)
-            if ids.len() == 0 {
-                std.sys.Stdio.write_out("(no sessions yet)\n")?
-            } else {
-                for id in ids {
-                    std.sys.Stdio.write_out("$id\n")?
-                }
-            }
-            continue
-        }
-        if t == "/memory" {
-            let mem = a.memory.load()
-            if mem.is_empty() {
-                std.sys.Stdio.write_out("(no memory)\n")?
-            } else {
-                std.sys.Stdio.write_out("$mem\n")?
-            }
-            continue
-        }
-        if t.starts_with("/model ") {
-            let m = t.replace("/model ", "").trim().clone()
-            if m.is_empty() {
-                std.sys.Stdio.write_out("usage: /model <id>\n")?
-            } else {
-                a.model = m.clone()
-                std.sys.Stdio.write_out("model -> $m\n")?
-            }
-            continue
-        }
-        if t.starts_with("/note ") {
-            let note = t.replace("/note ", "").trim().clone()
-            if a.memory.append(note) {
-                std.sys.Stdio.write_out("noted in ${a.memory.project_path()}\n")?
-            } else {
-                std.sys.Stdio.write_out("could not write memory\n")?
-            }
-            continue
-        }
-        if t.starts_with("/") {
-            std.sys.Stdio.write_out("unknown command; /help lists commands\n")?
-            continue
-        }
-        a.append_user(t.clone())
-        let out = Vec.new<str>()
-        let code = a.run_turn(mut out)
-        let i: u64 = 0
-        while i < out.len() {
-            let l = out.get_cloned(i) ?? ""
-            std.sys.Stdio.write_out("$l\n")?
-            i += 1
-        }
-        if code != 0 {
-            std.sys.Stdio.eprintln("rin: turn ended with status $code")
-        }
-    }
-    0
-}
-
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let args = std.os.args()
-    let home = home_dir()
+    let home = rin.cli.home_dir()
     let mut_model = std.sys.Env.var("RIN_MODEL") ?? rin.util.DEFAULT_MODEL
-    let mut_cwd = current_dir()
+    let mut_cwd = rin.cli.current_dir()
     let mut_max: u64 = rin.util.DEFAULT_MAX_STEPS
     let mut_compact: u64 = std.num.parse_u64(std.sys.Env.var("RIN_COMPACT_AT") ?? "") ?? rin.util.DEFAULT_COMPACT_AT
     let mut_prompt = ""
@@ -268,7 +58,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         i += 1
     }
     if mut_help {
-        std.sys.Stdio.write_out(usage())?
+        std.sys.Stdio.write_out(rin.cli.usage())?
         return 0
     }
     if mut_version {
@@ -296,7 +86,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
         return 0
     }
-    let key_opt = api_key(home)
+    let key_opt = rin.cli.api_key(home)
     if key_opt is .None {
         std.sys.Stdio.eprintln("rin: OPENCODE_GO_API_KEY is not set (or ~/.atlasr/opencode_go.key missing)")
         return 1
@@ -334,15 +124,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
     mut_agent.init()
     if mut_prompt.trim().is_empty() {
         if mut_plain {
-            return run_plain_repl(mut mut_agent)?
+            return rin.cli.run_plain_repl(mut mut_agent)?
         }
-        return provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
-            rin.tui_app.run(mut mut_agent)
+        return provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
+            rin.tui.run(mut mut_agent)
         }
     }
     mut_agent.append_user(mut_prompt.trim().clone())
     let out = Vec.new<str>()
-    let code = mut_agent.run_turn(mut out)
+    let code = mut_agent.run_turn(mut out, true)
     let oi: u64 = 0
     while oi < out.len() {
         let l = out.get_cloned(oi) ?? ""
@@ -356,7 +146,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
 }
 
 test "usage mentions tui and plain" {
-    let u = usage()
+    let u = rin.cli.usage()
     assert u.contains("--plain")
     assert u.contains("--session")
 }

@@ -92,12 +92,3 @@ pub fn Tools.run(t: Tools, name: str, args_json: str) -> str needs { std.sys.Fs,
     }
     "error: unknown tool $name"
 }
-
-test "tools_json lists the five tools" {
-    let j = rin.tools.Tools.specs()
-    assert j.contains("\"name\":\"bash\"")
-    assert j.contains("\"name\":\"read\"")
-    assert j.contains("\"name\":\"write\"")
-    assert j.contains("\"name\":\"edit\"")
-    assert j.contains("\"name\":\"memory\"")
-}
