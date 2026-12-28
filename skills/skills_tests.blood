@@ -67,10 +67,10 @@ test "discover scans project and user roots with precedence" {
         std.sys.write_text("/repo/.claude/skills/review/SKILL.md", "---\ndescription: Review code\n---\nbody")?
         std.sys.Fs.make_dir_all("/repo/.rin/skills")?
         std.sys.write_text("/repo/.rin/skills/notes.md", "---\ndescription: Loose skill\n---\nbody")?
-        std.sys.Fs.make_dir_all("/home/u/.agents/skills/pdf-tools")?
-        std.sys.write_text("/home/u/.agents/skills/pdf-tools/SKILL.md", "---\nname: pdf-tools\ndescription: USER PDFs\n---\nbody")?
-        std.sys.Fs.make_dir_all("/home/u/.pi/agent/skills/pi-skill")?
-        std.sys.write_text("/home/u/.pi/agent/skills/pi-skill/SKILL.md", "---\ndescription: From pi\n---\nbody")?
+        std.sys.Fs.make_dir_all("/home/u/.agents/skills/ignored-user")?
+        std.sys.write_text("/home/u/.agents/skills/ignored-user/SKILL.md", "---\ndescription: Only .rin counts at user level\n---\nbody")?
+        std.sys.Fs.make_dir_all("/home/u/.rin/skills/user-rin")?
+        std.sys.write_text("/home/u/.rin/skills/user-rin/SKILL.md", "---\ndescription: From rin user dir\n---\nbody")?
         let list = rin.skills.discover(repo, home)
         assert list.len() == 4
         if list.get_cloned(0) is .Some(s0) {
@@ -84,7 +84,7 @@ test "discover scans project and user roots with precedence" {
             assert s2.name == "review"
         }
         if list.get_cloned(3) is .Some(s3) {
-            assert s3.name == "pi-skill"
+            assert s3.name == "user-rin"
             assert s3.source == "user"
         }
     }

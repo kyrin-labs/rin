@@ -72,7 +72,7 @@ Commands: `/help`, `/exit`, `/quit`, `/model <id>`, `/compact`, `/sessions`, `/n
 - Auto-detects skills so the repo's own workflows are followed:
   - project: `.agents/skills/`, `.rin/skills/`, `.claude/skills/`, `.pi/skills/` in the working
     directory and parent folders (monorepo friendly; skip hidden folders and `node_modules`)
-  - user: `~/.agents/skills/`, `~/.rin/skills/`, `~/.claude/skills/`, `~/.pi/skills/`, `~/.pi/agent/skills/`
+  - user: only `~/.rin/skills/`
 - A skill is a folder with `SKILL.md` (YAML frontmatter `name`, `description`; optional
   `disable-model-invocation: true`) plus optional `scripts/`, `references/`, `assets/`; a loose
   `.md` with a description at the root of a skills folder also works. Description is required.

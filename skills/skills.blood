@@ -217,7 +217,7 @@ fn scan_root(mut out: Vec<Skill>, mut seen: Vec<str>, root: str, source: str) ne
 }
 
 /// Discover skills in project roots `.agents/skills`, `.rin/skills`, `.claude/skills`, `.pi/skills`
-/// (cwd first, then ancestor directories) and user roots in the home directory.
+/// (cwd first, then ancestor directories), plus the user root `~/.rin/skills`.
 /// Project skills override user skills; the first skill with a given name wins.
 pub fn discover(cwd: str, home: str) -> Vec<Skill> needs { std.sys.Fs } {
     let out = Vec.new<Skill>()
@@ -238,11 +238,7 @@ pub fn discover(cwd: str, home: str) -> Vec<Skill> needs { std.sys.Fs } {
         }
         mut_dir = up
     }
-    scan_root(mut out, mut seen, "$home/.agents/skills", "user")
     scan_root(mut out, mut seen, "$home/.rin/skills", "user")
-    scan_root(mut out, mut seen, "$home/.claude/skills", "user")
-    scan_root(mut out, mut seen, "$home/.pi/skills", "user")
-    scan_root(mut out, mut seen, "$home/.pi/agent/skills", "user")
     out
 }
 

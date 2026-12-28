@@ -63,7 +63,7 @@ status + ปุ่มลัดบรรทัดท้าย · คำตอบ 
 
 - auto-detect skills เพื่อให้ทำตาม workflow ของ repo:
   - project: `.agents/skills/`, `.rin/skills/`, `.claude/skills/`, `.pi/skills/` ใน cwd และ folder แม่ (รองรับ monorepo; ข้าม folder ซ่อนกับ `node_modules`)
-  - user: `~/.agents/skills/`, `~/.rin/skills/`, `~/.claude/skills/`, `~/.pi/skills/`, `~/.pi/agent/skills/`
+  - user: เฉพาะ `~/.rin/skills/`
 - skill = folder ที่มี `SKILL.md` (frontmatter `name`, `description`, จะใส่ `disable-model-invocation: true` ด้วยก็ได้) พร้อม `scripts/`, `references/`, `assets/`; หรือไฟล์ `.md` เดี่ยวที่มี description วางที่ root ของ skills folder · ต้องมี description
 - project ทับ user; ชื่อซ้ำกันใช้ตัวที่เจอก่อน
 - progressive disclosure: system prompt ใส่แค่ `<name>/<description>/<location>`; โมเดลจะอ่าน `SKILL.md` ด้วย tool `read` เมื่อตรงงาน แล้วใช้ไฟล์ใน skill ตาม directory นั้น

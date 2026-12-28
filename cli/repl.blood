@@ -33,9 +33,8 @@ SESSION & MEMORY
   Memory:   ./RIN.md and ~/.rin/RIN.md   (loaded into the system prompt; memory tool or /note)
 
 SKILLS
-  Auto-detected (SKILL.md folders) from .agents/skills, .rin/skills, .claude/skills,
-  .pi/skills in the working directory and parent folders, plus ~/.agents/skills,
-  ~/.rin/skills, ~/.claude/skills, ~/.pi/skills and ~/.pi/agent/skills.
+  Project (SKILL.md folders) from .agents/skills, .rin/skills, .claude/skills,
+  .pi/skills in the working directory and parent folders; user level only ~/.rin/skills.
   Only name/description/path are advertised; the model reads SKILL.md when needed.
 """
 }
