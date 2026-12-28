@@ -1,0 +1,103 @@
+namespace rin.tools
+
+/// Tool component: owns the working directory and executes the five tools.
+pub struct Tools {
+    pub cwd: str,
+    pub home: str,
+}
+
+pub fn Tools.new(cwd: str, home: str) -> Tools {
+    Tools { cwd: cwd.clone(), home: home.clone() }
+}
+
+pub fn Tools.specs() -> str {
+    """
+[
+  {"type":"function","function":{"name":"bash","description":"Run a shell command with sh -c in the working directory. Returns stdout and stderr (truncated to 60000 bytes).","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run"}},"required":["command"]}}},
+  {"type":"function","function":{"name":"read","description":"Read a text file. Returns the file content; optional 1-based line offset and limit.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"1-based first line (optional)"},"limit":{"type":"integer","description":"max lines (optional)"}},"required":["path"]}}},
+  {"type":"function","function":{"name":"write","description":"Create or overwrite a file with the given content.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
+  {"type":"function","function":{"name":"edit","description":"Replace all occurrences of old with new in a file. Fails if old is not found.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}}},
+  {"type":"function","function":{"name":"memory","description":"Append a durable note (project fact, decision, preference) to ./RIN.md so it is loaded into future sessions.","parameters":{"type":"object","properties":{"content":{"type":"string","description":"The note to remember"}},"required":["content"]}}}
+]
+"""
+}
+
+pub fn Tools.run(t: Tools, name: str, args_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let c = std.json.Cursor.new(std.bytes.of_str(args_json))
+    if name == "bash" {
+        let command = rin.util.str_field(c, "command")
+        if command.is_empty() {
+            return "error: missing command"
+        }
+        let cmd = std.sys.shell_command(command)
+        cmd.cwd = t.cwd.clone()
+        let out = try { std.sys.run_bytes(cmd, rin.util.OUTPUT_LIMIT)? } catch { std.sys.IoError { .. } => {
+            return "error: failed to run command"
+        } }
+        let so = std.text.from_utf8(out.stdout) ?? ""
+        let se = std.text.from_utf8(out.stderr) ?? ""
+        let tail = if out.truncated { "\n[output truncated]" } else { "" }
+        return "stdout:\n$so\nstderr:\n$se$tail"
+    } else if name == "read" {
+        let path = rin.util.str_field(c, "path")
+        let full = rin.util.resolve_path(t.cwd, path)
+        let text = try { std.sys.Fs.read_text(full)? } catch { std.sys.IoError { .. } => {
+            return "error: cannot read $full"
+        }, std.Malformed { .. } => {
+            return "error: $full is not valid UTF-8"
+        } }
+        let offset = rin.util.u64_field(c, "offset")
+        let limit = rin.util.u64_field(c, "limit")
+        return rin.util.lines_slice(text, offset, limit)
+    } else if name == "write" {
+        let path = rin.util.str_field(c, "path")
+        let content = rin.util.str_field(c, "content")
+        let full = rin.util.resolve_path(t.cwd, path)
+        let parent = try { std.path.parent(full)? } catch { NotFound { .. } => "" }
+        if !parent.is_empty() && parent != "/" {
+            try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => {} }
+        }
+        try { std.sys.write_text(full, content)? } catch { std.sys.IoError { .. } => {
+            return "error: cannot write $full"
+        } }
+        return "wrote ${content.len()} bytes to $full"
+    } else if name == "edit" {
+        let path = rin.util.str_field(c, "path")
+        let old = rin.util.str_field(c, "old")
+        let new = rin.util.str_field(c, "new")
+        let full = rin.util.resolve_path(t.cwd, path)
+        let text = try { std.sys.Fs.read_text(full)? } catch { std.sys.IoError { .. } => {
+            return "error: cannot read $full"
+        }, std.Malformed { .. } => {
+            return "error: $full is not valid UTF-8"
+        } }
+        if !text.contains(old) {
+            return "error: old string not found in $full"
+        }
+        let next = text.replace(old, new)
+        try { std.sys.write_text(full, next)? } catch { std.sys.IoError { .. } => {
+            return "error: cannot write $full"
+        } }
+        return "edited $full (replaced all occurrences)"
+    } else if name == "memory" {
+        let content = rin.util.str_field(c, "content")
+        if content.is_empty() {
+            return "error: missing content"
+        }
+        let mem = rin.memory.Memory { cwd: t.cwd.clone(), home: t.home.clone() }
+        if mem.append(content) {
+            return "remembered in ${mem.project_path()}"
+        }
+        return "error: could not write memory"
+    }
+    "error: unknown tool $name"
+}
+
+test "tools_json lists the five tools" {
+    let j = rin.tools.Tools.specs()
+    assert j.contains("\"name\":\"bash\"")
+    assert j.contains("\"name\":\"read\"")
+    assert j.contains("\"name\":\"write\"")
+    assert j.contains("\"name\":\"edit\"")
+    assert j.contains("\"name\":\"memory\"")
+}

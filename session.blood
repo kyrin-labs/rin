@@ -1,0 +1,85 @@
+namespace rin.session
+
+/// One saved conversation: JSONL file under ~/.rin/sessions/<id>.jsonl.
+pub struct Session {
+    pub id: str,
+    pub path: str,
+    pub home: str,
+}
+
+pub fn Session.of(home: str, id: str) -> Session {
+    let dir = "${home}/.rin/sessions"
+    Session { id: id.clone(), path: "$dir/$id.jsonl", home: home.clone() }
+}
+
+pub fn Session.ensure_dir(s: Session) needs { std.sys.Fs } {
+    let dir = "${s.home}/.rin/sessions"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn Session.load(s: Session) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let txt = rin.util.read_opt(s.path)
+    let ls = txt.lines()
+    let i: u64 = 0
+    while i < ls.len() {
+        let l = ls.get_cloned(i) ?? ""
+        if !l.trim().is_empty() {
+            out.push(move l)
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn Session.append(s: Session, raw_line: str) -> bool needs { std.sys.Fs } {
+    let cur = rin.util.read_opt(s.path)
+    let b = std.bytes.Bytes.new()
+    b.push_str(cur)
+    b.push_str(raw_line)
+    b.push_str("\n")
+    try { std.sys.write_text(s.path, b.to_str() ?? "")? } catch { std.sys.IoError { .. } => {
+        return false
+    } }
+    true
+}
+
+pub fn Session.save(s: Session, msgs: Vec<str>) -> bool needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < msgs.len() {
+        let m = msgs.get_cloned(i) ?? ""
+        b.push_str(m)
+        b.push_str("\n")
+        i += 1
+    }
+    try { std.sys.write_text(s.path, b.to_str() ?? "")? } catch { std.sys.IoError { .. } => {
+        return false
+    } }
+    true
+}
+
+pub fn Session.mark_last(s: Session) needs { std.sys.Fs } {
+    let dir = "${s.home}/.rin"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+    try { std.sys.write_text("${s.home}/.rin/last_session", s.id)? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn ids(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let dir = "${home}/.rin/sessions"
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => {
+        return out
+    } }
+    for e in entries {
+        if e.name.ends_with(".jsonl") {
+            out.push(move e.name.clone())
+        }
+    }
+    out
+}
+
+pub fn last_id(home: str) -> str needs { std.sys.Fs } {
+    let t = rin.util.read_opt("${home}/.rin/last_session")
+    t.trim().clone()
+}

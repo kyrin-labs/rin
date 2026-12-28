@@ -1,0 +1,68 @@
+namespace rin.memory
+
+/// Project/global memory component: loads ./RIN.md and ~/.rin/RIN.md, appends notes.
+pub struct Memory {
+    pub cwd: str,
+    pub home: str,
+}
+
+pub fn Memory.new(cwd: str, home: str) -> Memory {
+    Memory { cwd: cwd.clone(), home: home.clone() }
+}
+
+pub fn Memory.project_path(m: Memory) -> str {
+    if m.cwd == "" || m.cwd == "." {
+        "RIN.md"
+    } else if m.cwd.ends_with("/") {
+        "${m.cwd}RIN.md"
+    } else {
+        "${m.cwd}/RIN.md"
+    }
+}
+
+pub fn Memory.global_path(m: Memory) -> str {
+    "${m.home}/.rin/RIN.md"
+}
+
+pub fn Memory.load(m: Memory) -> str needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    let proj = rin.util.read_opt(m.project_path())
+    let p = proj.trim()
+    if !p.is_empty() {
+        b.push_str(p)
+    }
+    let global_txt = rin.util.read_opt(m.global_path())
+    let g = global_txt.trim()
+    if !g.is_empty() {
+        if b.len() > 0 {
+            b.push_str("\n")
+        }
+        b.push_str(g)
+    }
+    b.to_str() ?? ""
+}
+
+pub fn Memory.append(m: Memory, text: str) -> bool needs { std.sys.Fs } {
+    let path = m.project_path()
+    let cur = rin.util.read_opt(path)
+    let b = std.bytes.Bytes.new()
+    b.push_str(cur)
+    if !cur.is_empty() && !cur.ends_with("\n") {
+        b.push_str("\n")
+    }
+    b.push_str("- ")
+    b.push_str(text.trim())
+    b.push_str("\n")
+    try { std.sys.write_text(path, b.to_str() ?? "")? } catch { std.sys.IoError { .. } => {
+        return false
+    } }
+    true
+}
+
+test "memory paths" {
+    let m = rin.memory.Memory.new("/work", "/home/u")
+    assert m.project_path() == "/work/RIN.md"
+    assert m.global_path() == "/home/u/.rin/RIN.md"
+    let m2 = rin.memory.Memory.new(".", "/home/u")
+    assert m2.project_path() == "RIN.md"
+}

@@ -1,0 +1,286 @@
+namespace rin.tui_app
+
+/// Message type for the TUI runtime (must stay Copy; keys are handled in on_event).
+@derive(Copy)
+pub enum Msg { Noop }
+
+/// TUI component: owns the visible transcript, input box, scroll offset and the agent.
+pub struct App {
+    pub agent: rin.agent.Agent,
+    pub input: tui.TextInputState,
+    pub entries: Vec<str>,
+    pub transcript: Vec<str>,
+    pub status: str,
+    pub scroll: u64,
+    pub width: u64,
+    pub height: u64,
+}
+
+fn tui_help() -> str {
+    """
+Commands:
+  /help              show this help
+  /exit  /quit       leave Rin
+  /model <id>        switch model for the next turns
+  /compact           summarize older messages now
+  /sessions          list saved sessions
+  /new               reset the conversation context
+  /memory            show loaded memory (RIN.md files)
+  /note <text>       append a note to ./RIN.md
+Enter sends a request; PgUp / PgDn scroll the transcript; Ctrl+C quits.
+"""
+}
+
+pub fn App.new(agent: rin.agent.Agent) -> App {
+    App {
+        agent: agent.clone(),
+        input: tui.TextInputState.single_line(),
+        entries: Vec.new<str>(),
+        transcript: Vec.new<str>(),
+        status: "ready",
+        scroll: 0,
+        width: 92,
+        height: 24,
+    }
+}
+
+pub fn App.rebuild(mut s: App) {
+    s.transcript.clear()
+    let i: u64 = 0
+    while i < s.entries.len() {
+        let e = s.entries.get_cloned(i) ?? ""
+        let wrapped = rin.util.wrap_lines(e, s.width)
+        let j: u64 = 0
+        while j < wrapped.len() {
+            let l = wrapped.get_cloned(j) ?? ""
+            s.transcript.push(move l)
+            j += 1
+        }
+        i += 1
+    }
+}
+
+pub fn App.push_entry(mut s: App, text: str) {
+    let e = text.clone()
+    s.entries.push(move e)
+    let wrapped = rin.util.wrap_lines(text, s.width)
+    let j: u64 = 0
+    while j < wrapped.len() {
+        let l = wrapped.get_cloned(j) ?? ""
+        s.transcript.push(move l)
+        j += 1
+    }
+}
+
+fn slash(mut s: App, cmd: str) -> i32 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if cmd == "/exit" || cmd == "/quit" {
+        return 2
+    }
+    if cmd == "/help" {
+        s.push_entry(tui_help())
+        return 1
+    }
+    if cmd == "/compact" {
+        let n = s.agent.compact()
+        if n > 0 {
+            s.push_entry("[compacted $n old messages into a summary]")
+        } else {
+            s.push_entry("nothing to compact")
+        }
+        return 1
+    }
+    if cmd == "/new" {
+        s.agent.reset()
+        s.push_entry("new conversation context started")
+        return 1
+    }
+    if cmd == "/sessions" {
+        let ids = rin.session.ids(s.agent.home)
+        if ids.len() == 0 {
+            s.push_entry("(no sessions yet)")
+        } else {
+            let b = std.bytes.Bytes.new()
+            for id in ids {
+                b.push_str(id)
+                b.push_str("\n")
+            }
+            s.push_entry(b.to_str() ?? "")
+        }
+        return 1
+    }
+    if cmd == "/memory" {
+        let mem = s.agent.memory.load()
+        if mem.is_empty() {
+            s.push_entry("(no memory)")
+        } else {
+            s.push_entry(mem)
+        }
+        return 1
+    }
+    if cmd.starts_with("/model ") {
+        let m = cmd.replace("/model ", "").trim().clone()
+        if m.is_empty() {
+            s.push_entry("usage: /model <id>")
+        } else {
+            s.agent.model = m.clone()
+            s.push_entry("model -> $m")
+        }
+        return 1
+    }
+    if cmd.starts_with("/note ") {
+        let note = cmd.replace("/note ", "").trim().clone()
+        if s.agent.memory.append(note) {
+            s.push_entry("noted in ${s.agent.memory.project_path()}")
+        } else {
+            s.push_entry("could not write memory")
+        }
+        return 1
+    }
+    if cmd.starts_with("/") {
+        s.push_entry("unknown command; /help lists commands")
+        return 1
+    }
+    0
+}
+
+fn submit(mut s: App, raw: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let prompt = raw.trim().clone()
+    if prompt.is_empty() {
+        return
+    }
+    s.scroll = 0
+    s.push_entry("you> ${prompt}")
+    s.agent.append_user(prompt)
+    s.status = "thinking..."
+    let out = Vec.new<str>()
+    let code = s.agent.run_turn(mut out)
+    let i: u64 = 0
+    while i < out.len() {
+        let l = out.get_cloned(i) ?? ""
+        s.push_entry(l)
+        i += 1
+    }
+    if code == 0 {
+        s.status = "ready"
+    } else {
+        s.status = "turn failed ($code)"
+    }
+}
+
+fn draw(mut s: App, mut v: tui.View<Msg>) {
+    let total = s.transcript.len()
+    let view_h: u64 = if s.height > 12 { s.height - 9 } else { 4 }
+    let max_scroll = if total > view_h { total - view_h } else { 0 }
+    let off = if s.scroll > max_scroll { max_scroll } else { s.scroll }
+    let end = total - off
+    let start = if end > view_h { end - view_h } else { 0 }
+    v.col(tui.Box { padding: .all(1), height: .Fill }) { mut v =>
+        v.text("Rin ${rin.util.VERSION}  ·  model ${s.agent.model}  ·  session ${s.agent.session.id}", .{ bold: true })
+        v.text("cwd ${s.agent.cwd}", .{ dim: true })
+        v.col(tui.Box { height: .Fill, clip: true }) { mut v =>
+            let i = start
+            while i < end {
+                let line = s.transcript.get_cloned(i) ?? ""
+                v.text(line)
+                i += 1
+            }
+        }
+        tui.text_input(mut v, "prompt", mut s.input, "Ask Rin...", tui.TextInputOptions {})
+        v.text("${s.status}  ·  Enter send · PgUp/PgDn scroll · Ctrl+C quit", .{ dim: true })
+    }
+}
+
+fn update(mut s: App, msg: Msg) -> tui.Action {
+    match msg {
+        .Noop => .None
+    }
+}
+
+fn on_event(mut s: App, ev: terminal.Event, bytes: [u8]) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if ev is .Resize { cols, rows, .. } {
+        s.height = rows.to_u64()
+        if cols > 12 {
+            s.width = cols.to_u64() - 8
+        } else {
+            s.width = 60
+        }
+        s.rebuild()
+        return .Redraw
+    }
+    if ev is .Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_PRESS || kind == terminal.KEY_REPEAT {
+            if code == 3 || (code == 99 && (mods & terminal.MOD_CTRL) != 0) {
+                return .Quit
+            }
+            if code == terminal.KEY_PAGE_UP {
+                s.scroll += 10
+                return .Redraw
+            }
+            if code == terminal.KEY_PAGE_DOWN {
+                if s.scroll > 10 {
+                    s.scroll -= 10
+                } else {
+                    s.scroll = 0
+                }
+                return .Redraw
+            }
+            let act = s.input.handle_key(tui.KeyEvent { code: code, mods: mods, kind: kind })
+            if act is .Submit {
+                let text = s.input.text()
+                let cmd = text.trim().clone()
+                s.input.clear()
+                if cmd.is_empty() {
+                    return .Redraw
+                }
+                let rc = slash(mut s, cmd)
+                if rc == 2 {
+                    return .Quit
+                }
+                if rc == 0 {
+                    submit(mut s, cmd)
+                }
+                return .Redraw
+            } else if act is .Changed {
+                return .Redraw
+            } else if act is .Cancel {
+                s.input.clear()
+                return .Redraw
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+pub fn run(mut agent: rin.agent.Agent) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let config = tui.RunConfig { title: "Rin" }
+        let rt = tui.Runtime.new<Msg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(16)
+        defer std.sync.Channel.release(inbox)
+        let app = rin.tui_app.App.new(agent)
+        app.push_entry("Rin ${rin.util.VERSION} — type a request, /help for commands.")
+        let n = app.agent.msgs.len()
+        if n > 1 {
+            app.push_entry("resumed session ${app.agent.session.id} ($n messages)")
+        }
+        let status = tui.run(
+            mut rt, mut app, config, wake, inbox,
+            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, move msg => update(mut s, msg) },
+            { mut s, ev, b => on_event(mut s, ev, b) },
+        )
+    if status == 0 { 0 } else { 1 }
+}
+
+test "tui app draws header and entries" {
+    let s = rin.session.Session.of("/tmp", "t")
+    let a = rin.agent.Agent.new("/work", "/home/u", "m", "k", s, 3, 100)
+    let app = rin.tui_app.App.new(a)
+    app.push_entry("hello tui")
+    let ta = tui.TestApp.new<Msg>(80, 20)
+    ta.draw { mut v => draw(mut app, mut v) }
+    assert ta.contains("hello tui")
+    assert ta.contains("Rin ${rin.util.VERSION}")
+}

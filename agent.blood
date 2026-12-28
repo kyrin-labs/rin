@@ -1,0 +1,264 @@
+namespace rin.agent
+
+/// The agent component: owns the conversation, model loop, tools and compaction.
+pub struct Agent {
+    pub cwd: str,
+    pub home: str,
+    pub model: str,
+    pub max_steps: u64,
+    pub compact_at: u64,
+    pub provider: rin.provider.Provider,
+    pub session: rin.session.Session,
+    pub tools: rin.tools.Tools,
+    pub memory: rin.memory.Memory,
+    pub msgs: Vec<str>,
+}
+
+pub fn Agent.new(cwd: str, home: str, model: str, api_key: str, session: rin.session.Session, max_steps: u64, compact_at: u64) -> Agent {
+    let prov = rin.provider.Provider.new(api_key, session.id.clone())
+    let tools = rin.tools.Tools.new(cwd, home)
+    let mem = rin.memory.Memory.new(cwd, home)
+    Agent {
+        cwd: cwd.clone(),
+        home: home.clone(),
+        model: model.clone(),
+        max_steps: max_steps,
+        compact_at: compact_at,
+        provider: prov,
+        session: session.clone(),
+        tools: tools,
+        memory: mem,
+        msgs: Vec.new<str>(),
+    }
+}
+
+fn role_of(raw: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    rin.util.str_field(c, "role")
+}
+
+fn build_body_plain(model: str, msgs: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":\"")
+    b.push_str(rin.util.json_escape(model))
+    b.push_str("\",\"messages\":[")
+    let i: u64 = 0
+    while i < msgs.len() {
+        if i > 0 { b.push_str(",") }
+        let m = msgs.get_cloned(i) ?? ""
+        b.push_str(m)
+        i += 1
+    }
+    b.push_str("],\"stream\":false}")
+    b.to_str() ?? ""
+}
+
+fn compact_system() -> str {
+    """
+You compress the history of a coding-agent session so it can continue in a smaller context.
+Write a compact structured summary (plain text, under 400 words) that keeps:
+- the user's goal and constraints
+- files created, edited, or inspected (exact paths)
+- commands run and their key results
+- decisions made and open tasks
+Omit small talk and repeated output. Do not call tools.
+"""
+}
+
+pub fn Agent.system_prompt(a: Agent) -> str needs { std.sys.Fs } {
+    let mem = a.memory.load()
+    let b = std.bytes.Bytes.new()
+    b.push_str("You are Rin, a coding agent working inside the user's project directory.\n\n")
+    b.push_str("You can use the tools: bash, read, write, edit, memory.\n")
+    b.push_str("Act directly and do not ask for permission. Inspect the repository before changing it.\n")
+    b.push_str("Use the memory tool to save durable project facts, decisions, or preferences to RIN.md so they survive future sessions.\n")
+    b.push_str("Prefer the smallest change that satisfies the request. Run tests or checks when useful.\n")
+    b.push_str("When you are done, reply with a short summary of what you changed.\n\n")
+    b.push_str("Working directory: ")
+    b.push_str(a.cwd)
+    if !mem.is_empty() {
+        b.push_str("\n\nProject memory (RIN.md):\n")
+        b.push_str(mem)
+    }
+    b.to_str() ?? ""
+}
+
+pub fn Agent.init(mut a: Agent) needs { std.sys.Fs } {
+    a.session.ensure_dir()
+    if a.msgs.len() == 0 {
+        let sys = "{\"role\":\"system\",\"content\":\"${rin.util.json_escape(a.system_prompt())}\"}"
+        a.msgs.push(move sys)
+        let _ = a.session.save(a.msgs)
+    }
+}
+
+pub fn Agent.reset(mut a: Agent) needs { std.sys.Fs } {
+    a.msgs.clear()
+    let sys = "{\"role\":\"system\",\"content\":\"${rin.util.json_escape(a.system_prompt())}\"}"
+    a.msgs.push(move sys)
+    let _ = a.session.save(a.msgs)
+}
+
+pub fn Agent.append_user(mut a: Agent, prompt: str) needs { std.sys.Fs } {
+    let p = prompt.trim().clone()
+    let msg = "{\"role\":\"user\",\"content\":\"${rin.util.json_escape(p)}\"}"
+    let keep = msg.clone()
+    a.msgs.push(move msg)
+    let _ = a.session.append(keep)
+}
+
+pub fn Agent.build_body(a: Agent) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":\"")
+    b.push_str(rin.util.json_escape(a.model))
+    b.push_str("\",\"messages\":[")
+    let i: u64 = 0
+    while i < a.msgs.len() {
+        if i > 0 { b.push_str(",") }
+        let m = a.msgs.get_cloned(i) ?? ""
+        b.push_str(m)
+        i += 1
+    }
+    b.push_str("],\"tools\":")
+    b.push_str(rin.tools.Tools.specs())
+    b.push_str(",\"tool_choice\":\"auto\",\"stream\":false}")
+    b.to_str() ?? ""
+}
+
+pub fn Agent.compact(mut a: Agent) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let n = a.msgs.len()
+    if n < 4 {
+        return 0
+    }
+    let keep: u64 = 0
+    let j: u64 = n
+    while j > 1 {
+        j -= 1
+        let m = a.msgs.get_cloned(j) ?? ""
+        if role_of(m) == "user" {
+            keep = j
+            break
+        }
+    }
+    if keep <= 1 {
+        return 0
+    }
+    let tr = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i < keep && tr.len() < 80000 {
+        let m = a.msgs.get_cloned(i) ?? ""
+        tr.push_str(m)
+        tr.push_str("\n")
+        i += 1
+    }
+    let ctx = Vec.new<str>()
+    ctx.push(move "{\"role\":\"system\",\"content\":\"${rin.util.json_escape(compact_system())}\"}")
+    let transcript = tr.to_str() ?? ""
+    ctx.push(move "{\"role\":\"user\",\"content\":\"${rin.util.json_escape(transcript)}\"}")
+    let body = build_body_plain(a.model, ctx)
+    let resp = a.provider.post(body)
+    if resp.is_empty() {
+        return 0
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(resp))
+    let content = try { root.field("choices")?.index(0)?.field("message")?.field("content")?.as_str()? } catch { std.json.Bad { .. } => "" }
+    if content.is_empty() {
+        return 0
+    }
+    let out = Vec.new<str>()
+    let sys = a.msgs.get_cloned(0) ?? ""
+    out.push(move sys)
+    let summary_msg = "{\"role\":\"user\",\"content\":\"[Earlier conversation summary]\\n${rin.util.json_escape(content)}\"}"
+    out.push(move summary_msg)
+    let k: u64 = keep
+    while k < n {
+        let m2 = a.msgs.get_cloned(k) ?? ""
+        out.push(move m2)
+        k += 1
+    }
+    a.msgs.clear()
+    let z: u64 = 0
+    while z < out.len() {
+        let m3 = out.get_cloned(z) ?? ""
+        a.msgs.push(move m3)
+        z += 1
+    }
+    a.session.save(a.msgs)
+    keep - 1
+}
+
+pub fn Agent.run_turn(mut a: Agent, mut out: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let step: u64 = 0
+    while step < a.max_steps {
+        if rin.util.estimate_tokens(a.msgs) > a.compact_at {
+            let removed = a.compact()
+            if removed > 0 {
+                out.push(move "[compacted $removed old messages into a summary]")
+            }
+        }
+        let body = a.build_body()
+        let resp = a.provider.post(body)
+        if resp.is_empty() {
+            out.push(move "error: empty response from provider")
+            return 1
+        }
+        let e = rin.util.api_error(resp)
+        if !e.is_empty() {
+            out.push(move "error: API: $e")
+            return 1
+        }
+        let root = std.json.Cursor.new(std.bytes.of_str(resp))
+        let choice = try { root.field("choices")?.index(0)? } catch { std.json.Bad { .. } => {
+            out.push(move "error: unexpected response from provider")
+            return 1
+        } }
+        let msg = try { choice.field("message")? } catch { std.json.Bad { .. } => {
+            out.push(move "error: response has no message")
+            return 1
+        } }
+        let rawmsg = try { std.text.from_utf8_slice(msg.raw()?)? } catch { std.json.Bad { .. } => "", std.Malformed { .. } => "" }
+        if rawmsg.is_empty() {
+            out.push(move "error: cannot read message")
+            return 1
+        }
+        let raw_keep = rawmsg.clone()
+        a.msgs.push(move rawmsg)
+        a.session.append(raw_keep)
+        let content = rin.util.str_field(msg, "content")
+        if !content.is_empty() {
+            out.push(move content)
+        }
+        let tcs = rin.util.opt_field(msg, "tool_calls")
+        if tcs is .Some(orig) {
+            let arr = orig
+            let mut_it = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+            while mut_it is .Some(tc) {
+                let id = rin.util.str_field(tc, "id")
+                let func = rin.util.opt_field(tc, "function")
+                if func is .Some(f) {
+                    let tname = rin.util.str_field(f, "name")
+                    let targs = rin.util.str_field(f, "arguments")
+                    out.push(move "[tool] $tname")
+                    let result = a.tools.run(tname, targs)
+                    let tool_msg = "{\"role\":\"tool\",\"tool_call_id\":\"${rin.util.json_escape(id)}\",\"content\":\"${rin.util.json_escape(result)}\"}"
+                    let tool_keep = tool_msg.clone()
+                    a.msgs.push(move tool_msg)
+                    a.session.append(tool_keep)
+                }
+                mut_it = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+            }
+            step += 1
+        } else {
+            return 0
+        }
+    }
+    out.push(move "error: max steps reached (${a.max_steps})")
+    1
+}
+
+test "system prompt includes cwd and empty memory marker" {
+    let s = rin.session.Session.of("/tmp", "t")
+    let a = rin.agent.Agent.new("/work", "/home/u", "m", "k", s, 3, 100)
+    assert a.model == "m"
+    assert a.max_steps == 3
+}

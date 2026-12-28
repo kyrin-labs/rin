@@ -1,12 +1,11 @@
 # Rin Agent
 
-A coding agent CLI written in [Blood](https://blood-lang.org) — usable plainly like `pi`:
-one binary, five tools (`bash`, `read`, `write`, `edit`, `memory`), **no permission gates**, and a
-single provider for now: **OpenCode Go**. It keeps sessions on disk, loads project memory, and
-compacts long conversations into a summary.
+A coding agent CLI written in [Blood](https://blood-lang.org) — one binary, a full-screen TUI
+(like Claude Code / pi), five tools (`bash`, `read`, `write`, `edit`, `memory`), **no permission
+gates**, and a single provider for now: **OpenCode Go**. Sessions persist to disk, project memory is
+loaded automatically, and long conversations are compacted into a summary.
 
-> Status: prototype (MVP). Chat Completions over `curl`, non-streaming. Not affiliated with
-> opencode / pi.
+> Status: prototype (MVP). Chat Completions over `curl`, non-streaming.
 
 ## Provider (copied from AtlasR)
 
@@ -40,87 +39,76 @@ blood build -o rin
 ```bash
 export OPENCODE_GO_API_KEY=...        # or rely on ~/.atlasr/opencode_go.key
 
-rin                                    # interactive session
-rin "list the files in this repo"      # one-shot; the session is saved
-rin -p "create hello.py that prints hi, run it with python3"
-rin -c                                 # continue the most recent session
+rin                                    # full-screen TUI (default)
+rin --plain                            # line-mode REPL (pipe-friendly)
+rin "list the files in this repo"      # one-shot; session is saved
+rin -c                                 # resume the most recent session (TUI)
 rin --session s-...                    # resume a specific session
 rin sessions                           # list saved sessions
-rin --model kimi-k3.1-pro              # pick another model
-rin --cwd ~/some/repo                  # work in another directory
+rin --model kimi-k3.1-pro
+rin --cwd ~/some/repo
 rin models
 rin --help
 ```
 
-### Interactive mode
+### TUI
 
-```
-rin> fix the failing test in tests/api.test.ts
-rin> /compact
-rin> /model deepseek-v4.1-flash
-rin> /note this repo uses tabs
-rin> /exit
-```
-
-Commands: `/help`, `/exit`, `/quit`, `/model <id>`, `/compact`, `/sessions`, `/new`, `/memory`,
-`/note <text>`. Anything else is sent to the model.
+Full-screen terminal UI (alternate screen): header shows version, model and session id; the
+transcript scrolls with PgUp/PgDn; the input box sits at the bottom; status + key hints on the last
+line. Type a request and press Enter. Commands: `/help`, `/exit`, `/quit`, `/model <id>`,
+`/compact`, `/sessions`, `/new`, `/memory`, `/note <text>`. Ctrl+C quits.
 
 ### Sessions
 
 - Every run writes messages as JSONL to `~/.rin/sessions/<id>.jsonl`; the newest id is kept in
   `~/.rin/last_session`.
-- `rin -c` / `rin --continue` resumes the last session; `rin --session <id>` resumes a specific one.
+- `rin -c` resumes the last session; `rin --session <id>` resumes a specific one; the TUI shows
+  `resumed session … (N messages)`.
 - The session id doubles as the `x-opencode-session` header for the provider.
-- Interactive `/new` clears the in-memory history and starts a fresh context in the same session.
 
 ### Memory
 
 - `./RIN.md` (project) and `~/.rin/RIN.md` (global) are loaded into the system prompt automatically.
-- The model can call the `memory` tool to append a durable note to `./RIN.md`.
-- `/note <text>` appends a bullet to `./RIN.md`; `/memory` shows what is currently loaded.
+- The model can call the `memory` tool to append a durable note to `./RIN.md`; `/note <text>`
+  appends a bullet; `/memory` shows what is loaded.
 
 ### Compaction
 
-- Before each model call Rin estimates history size (`chars / 4`). When it exceeds
-  `--compact-at` (default `100000` tokens, env `RIN_COMPACT_AT`), older messages are summarized by
-  the model into one `[Earlier conversation summary]` message and kept messages stay verbatim.
-- Current turn (from the latest user message) is never compacted, so tool-call/tool-result pairs
-  stay valid.
-- `/compact` runs it manually; the session file is rewritten to the compacted history.
-- `--compact-at 50` is handy to see it trigger in a test.
+- Before each model call Rin estimates history size (`chars / 4`). Above `--compact-at`
+  (default `100000`, env `RIN_COMPACT_AT`) older messages are summarized by the model into one
+  `[Earlier conversation summary]` message; the current turn is kept verbatim so tool-call/tool-result
+  pairs stay valid. `/compact` runs it manually; the session file is rewritten.
 
-### Tools
+## Components (OOP layout)
 
-- `bash` — `sh -c <command>` in the working directory
-- `read` — read a text file (optional 1-based `offset`, `limit`)
-- `write` — create or overwrite a file (creates parent directories)
-- `edit` — replace all occurrences of `old` with `new` in a file
-- `memory` — append a note to `./RIN.md`
+Blood has no classes, so each component is a `struct` with methods in its own file/namespace:
 
-There are **no approval prompts**. Tools run directly in the target directory; use `--cwd` to point
-Rin at the repo you mean.
-
-## Layout
-
-```
-package.blood   Blood manifest (entry: rin.main)
-main.blood      entire agent: CLI, REPL, sessions, memory, compaction, provider, tools, tests
-```
+| file | namespace | component |
+|---|---|---|
+| `main.blood` | `rin` | CLI entry, flags, `--plain` REPL, one-shot |
+| `tui_app.blood` | `rin.tui_app` | `App` — draw / update / on_event, slash commands, TUI runtime |
+| `agent.blood` | `rin.agent` | `Agent` — conversation, model loop, compaction, system prompt |
+| `provider.blood` | `rin.provider` | `Provider` — OpenCode Go chat/models over curl |
+| `tools.blood` | `rin.tools` | `Tools` — specs + run for bash/read/write/edit/memory |
+| `session.blood` | `rin.session` | `Session` — JSONL save/load/list/mark-last |
+| `memory.blood` | `rin.memory` | `Memory` — RIN.md load/append |
+| `util.blood` | `rin.util` | JSON helpers, path/text helpers, wrapping, version constants |
 
 ## Tests
 
 ```bash
-blood test --engine vm     # 12 pure unit tests (no Clang needed)
+blood test      # 13 tests (util/memory/tools/tui), needs Clang for the TUI test
+blood test --engine vm   # pure tests only
 ```
 
 ## Known limits (MVP)
 
-- non-streaming output
+- non-streaming output; the TUI blocks while a turn is running
 - one provider (OpenCode Go); key lookup falls back to AtlasR's key file
-- no tokenizer: compaction uses a `chars / 4` estimate instead of real token counts
+- no tokenizer: compaction uses a `chars / 4` estimate
 - no git/worktree/tombstone features yet
-- `edit` replaces all occurrences and does not use a fuzzy matcher
-- HTTP goes through the `curl` binary so the MVP does not depend on the unaudited TLS stack of Blood
+- `edit` replaces all occurrences and is not fuzzy
+- HTTP goes through the `curl` binary (avoids Blood's unaudited TLS stack)
 
 ## License
 

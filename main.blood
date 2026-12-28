@@ -1,30 +1,13 @@
 namespace rin
 
-const VERSION: str = "0.2.0"
-const BASE_URL: str = "https://opencode.ai/inference/go"
-const CHAT_URL: str = "https://opencode.ai/inference/go/v1/chat/completions"
-const MODELS_URL: str = "https://opencode.ai/inference/go/v1/models"
-const DEFAULT_MODEL: str = "deepseek-v4.1-flash"
-const DEFAULT_MAX_STEPS: u64 = 30
-const DEFAULT_COMPACT_AT: u64 = 100000
-const OUTPUT_LIMIT: u64 = 60000
-
-pub struct Config {
-    pub model: str
-    pub cwd: str
-    pub max_steps: u64
-    pub api_key: str
-    pub compact_at: u64
-    pub session_id: str
-}
-
 fn usage() -> str {
     """
 rin — coding agent (Blood, OpenCode Go)
 
 USAGE
-  rin                          start an interactive session (saves to ~/.rin/sessions)
-  rin "PROMPT"                 one-shot task in the current directory (session is saved)
+  rin                          interactive TUI (saved session, memory, compaction)
+  rin --plain                  line-mode REPL instead of the TUI (pipe-friendly)
+  rin "PROMPT"                 one-shot task in the current directory
   rin -p "PROMPT"              same, explicit flag
   rin -c, --continue           resume the most recent session
   rin --session <ID>           resume a specific session
@@ -39,21 +22,18 @@ OPTIONS
   --compact-at <TOKENS>        compact history above this estimate (default: 100000; env RIN_COMPACT_AT)
   -h, --help                   this help
 
-INTERACTIVE COMMANDS
-  /help  /exit  /model <id>  /compact  /sessions  /new  /memory  /note <text>
-
 ENV
   OPENCODE_GO_API_KEY          API key (required; falls back to ~/.atlasr/opencode_go.key)
   RIN_MODEL                    default model id
   RIN_COMPACT_AT               compaction threshold (estimated tokens)
 
 SESSION & MEMORY
-  Sessions: ~/.rin/sessions/<id>.jsonl   (messages; resume with -c or --session)
-  Memory:   ./RIN.md and ~/.rin/RIN.md   (loaded into the system prompt; updated by the memory tool or /note)
+  Sessions: ~/.rin/sessions/<id>.jsonl   (resume with -c or --session)
+  Memory:   ./RIN.md and ~/.rin/RIN.md   (loaded into the system prompt; memory tool or /note)
 """
 }
 
-fn repl_help() -> str {
+fn plain_help() -> str {
     """
 Commands:
   /help              show this help
@@ -61,144 +41,17 @@ Commands:
   /model <id>        switch model for the next turns
   /compact           summarize older messages now
   /sessions          list saved sessions
-  /new               start a new session (fresh history)
+  /new               reset the conversation context
   /memory            show loaded memory (RIN.md files)
   /note <text>       append a note to ./RIN.md
-Anything else is sent to the model as your request.
 """
-}
-
-fn json_escape(s: str) -> str {
-    let b = std.bytes.Bytes.new()
-    for c in std.bytes.of_str(s) {
-        if c == 34 {
-            b.push_str("\\\"")
-        } else if c == 92 {
-            b.push_str("\\\\")
-        } else if c == 10 {
-            b.push_str("\\n")
-        } else if c == 13 {
-            b.push_str("\\r")
-        } else if c == 9 {
-            b.push_str("\\t")
-        } else if c < 32 {
-            b.push_byte(32)
-        } else {
-            b.push_byte(c)
-        }
-    }
-    b.to_str() ?? ""
-}
-
-fn tools_json() -> str {
-    """
-[
-  {"type":"function","function":{"name":"bash","description":"Run a shell command with sh -c in the working directory. Returns stdout and stderr (truncated to 60000 bytes).","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run"}},"required":["command"]}}},
-  {"type":"function","function":{"name":"read","description":"Read a text file. Returns the file content; optional 1-based line offset and limit.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"1-based first line (optional)"},"limit":{"type":"integer","description":"max lines (optional)"}},"required":["path"]}}},
-  {"type":"function","function":{"name":"write","description":"Create or overwrite a file with the given content.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
-  {"type":"function","function":{"name":"edit","description":"Replace all occurrences of old with new in a file. Fails if old is not found.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}}},
-  {"type":"function","function":{"name":"memory","description":"Append a durable note (project fact, decision, preference) to ./RIN.md so it is loaded into future sessions.","parameters":{"type":"object","properties":{"content":{"type":"string","description":"The note to remember"}},"required":["content"]}}}
-]
-"""
-}
-
-fn memory_path(cwd: str) -> str {
-    if cwd == "" || cwd == "." {
-        "RIN.md"
-    } else if cwd.ends_with("/") {
-        "${cwd}RIN.md"
-    } else {
-        "$cwd/RIN.md"
-    }
 }
 
 fn home_dir() -> str needs { std.sys.Env } {
     std.sys.Env.var("HOME") ?? "."
 }
 
-fn sessions_dir() -> str needs { std.sys.Env } {
-    "${home_dir()}/.rin/sessions"
-}
-
-fn session_path_for(id: str) -> str needs { std.sys.Env } {
-    "${sessions_dir()}/$id.jsonl"
-}
-
-fn last_path() -> str needs { std.sys.Env } {
-    "${home_dir()}/.rin/last_session"
-}
-
-fn read_opt(path: str) -> str needs { std.sys.Fs } {
-    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
-}
-
-fn file_exists(path: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-}
-
-fn load_memory(cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    let b = std.bytes.Bytes.new()
-    let proj = read_opt(memory_path(cwd))
-    let p = proj.trim()
-    if !p.is_empty() {
-        b.push_str(p)
-    }
-    let global_txt = read_opt("${home_dir()}/.rin/RIN.md")
-    let g = global_txt.trim()
-    if !g.is_empty() {
-        if b.len() > 0 { b.push_str("\n") }
-        b.push_str(g)
-    }
-    b.to_str() ?? ""
-}
-
-fn append_memory(cwd: str, text: str) -> bool needs { std.sys.Fs } {
-    let path = memory_path(cwd)
-    let cur = read_opt(path)
-    let b = std.bytes.Bytes.new()
-    b.push_str(cur)
-    if !cur.is_empty() && !cur.ends_with("\n") {
-        b.push_str("\n")
-    }
-    b.push_str("- ")
-    b.push_str(text.trim())
-    b.push_str("\n")
-    try { std.sys.write_text(path, b.to_str() ?? "")? } catch { std.sys.IoError { .. } => {
-        return false
-    } }
-    true
-}
-
-fn system_prompt(cwd: str, memory: str) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str("You are Rin, a coding agent working inside the user's project directory.\n\n")
-    b.push_str("You can use the tools: bash, read, write, edit, memory.\n")
-    b.push_str("Act directly and do not ask for permission. Inspect the repository before changing it.\n")
-    b.push_str("Use the memory tool to save durable project facts, decisions, or preferences to RIN.md so they survive future sessions.\n")
-    b.push_str("Prefer the smallest change that satisfies the request. Run tests or checks when useful.\n")
-    b.push_str("When you are done, reply with a short summary of what you changed.\n\n")
-    b.push_str("Working directory: ")
-    b.push_str(cwd)
-    if !memory.is_empty() {
-        b.push_str("\n\nProject memory (RIN.md):\n")
-        b.push_str(memory)
-    }
-    b.to_str() ?? ""
-}
-
-fn compact_system() -> str {
-    """
-You compress the history of a coding-agent session so it can continue in a smaller context.
-Write a compact structured summary (plain text, under 400 words) that keeps:
-- the user's goal and constraints
-- files created, edited, or inspected (exact paths)
-- commands run and their key results
-- decisions made and open tasks
-Omit small talk and repeated output. Do not call tools.
-"""
-}
-
-fn api_key() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+fn api_key(home: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("OPENCODE_GO_API_KEY") is .Some(k) {
         let t = k.trim()
         if !t.is_empty() {
@@ -211,8 +64,7 @@ fn api_key() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
             return .Some(t.clone())
         }
     }
-    let path = "${home_dir()}/.atlasr/opencode_go.key"
-    let txt = read_opt(path)
+    let txt = rin.util.read_opt("${home}/.atlasr/opencode_go.key")
     let t = txt.trim()
     if t.is_empty() { .None } else { .Some(t.clone()) }
 }
@@ -225,438 +77,6 @@ fn current_dir() -> str needs { std.sys.Process, std.sys.Env } {
     let s = std.text.from_utf8(out.stdout) ?? "."
     let t = s.trim()
     if t.is_empty() { "." } else { t.clone() }
-}
-
-fn tmp_path() -> str needs { std.sys.Env, std.sys.Process } {
-    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
-    let pid = std.sys.Process.pid()
-    "$dir/rin-req-$pid.json"
-}
-
-fn curl_post(url: str, api_key: str, body: str, session_id: str) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let tmp = tmp_path()
-    try { std.sys.write_text(tmp, body)? } catch { std.sys.IoError { .. } => {
-        std.sys.Stdio.eprintln("rin: cannot write temp file $tmp")
-        return ""
-    } }
-    let cmd = std.sys.Command {
-        program: "curl",
-        args: ["-sS", "--max-time", "600", "-H", "Content-Type: application/json", "-H", "Authorization: Bearer ${api_key}", "-H", "x-opencode-session: ${session_id}", "-H", "x-opencode-client: rin", "--data-binary", "@$tmp", url.clone()],
-        cwd: "",
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
-        timeout_ns: 0,
-    }
-    let out = try { std.sys.run_bytes(cmd, 16_000_000)? } catch { std.sys.IoError { .. } => {
-        std.sys.Stdio.eprintln("rin: failed to run curl")
-        return ""
-    } }
-    try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => {} }
-    let so = std.text.from_utf8(out.stdout) ?? ""
-    if so.is_empty() {
-        let se = std.text.from_utf8(out.stderr) ?? ""
-        std.sys.Stdio.eprintln("rin: curl error: $se")
-    }
-    so
-}
-
-fn curl_models(api_key: str) -> str needs { std.sys.Stdio, std.sys.Process } {
-    let cmd = std.sys.Command {
-        program: "curl",
-        args: ["-sS", "--max-time", "60", "-H", "Authorization: Bearer ${api_key}", MODELS_URL],
-        cwd: "",
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
-        timeout_ns: 0,
-    }
-    let out = try { std.sys.run_bytes(cmd, 8_000_000)? } catch { std.sys.IoError { .. } => {
-        std.sys.Stdio.eprintln("rin: failed to run curl")
-        return ""
-    } }
-    let so = std.text.from_utf8(out.stdout) ?? ""
-    if so.is_empty() {
-        let se = std.text.from_utf8(out.stderr) ?? ""
-        std.sys.Stdio.eprintln("rin: curl error: $se")
-    }
-    so
-}
-
-fn opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
-    try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None }
-}
-
-fn str_field(c: std.json.Cursor, key: str) -> str {
-    try { c.field(key)?.as_str()? } catch { std.json.Bad { .. } => "" }
-}
-
-fn u64_field(c: std.json.Cursor, key: str) -> u64 {
-    try { c.field(key)?.as_u64()? } catch { std.json.Bad { .. } => 0 }
-}
-
-fn resolve_path(cwd: str, path: str) -> str {
-    if path.starts_with("/") {
-        path.clone()
-    } else if cwd == "" || cwd == "." {
-        path.clone()
-    } else if cwd.ends_with("/") {
-        "$cwd$path"
-    } else {
-        "$cwd/$path"
-    }
-}
-
-fn lines_slice(text: str, offset: u64, limit: u64) -> str {
-    if offset <= 1 && limit == 0 {
-        return text.clone()
-    }
-    let lines = text.lines()
-    let start: u64 = if offset > 1 { offset - 1 } else { 0 }
-    let end: u64 = lines.len()
-    if limit > 0 && start + limit < end {
-        end = start + limit
-    }
-    let b = std.bytes.Bytes.new()
-    let i: u64 = start
-    while i < end && i < lines.len() {
-        if i > start { b.push_str("\n") }
-        let line = lines.get_cloned(i) ?? ""
-        b.push_str(line)
-        i += 1
-    }
-    b.to_str() ?? ""
-}
-
-fn run_tool(cwd: str, name: str, args_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let c = std.json.Cursor.new(std.bytes.of_str(args_json))
-    if name == "bash" {
-        let command = str_field(c, "command")
-        if command.is_empty() {
-            return "error: missing command"
-        }
-        let cmd = std.sys.shell_command(command)
-        cmd.cwd = cwd.clone()
-        let out = try { std.sys.run_bytes(cmd, OUTPUT_LIMIT)? } catch { std.sys.IoError { .. } => {
-            return "error: failed to run command"
-        } }
-        let so = std.text.from_utf8(out.stdout) ?? ""
-        let se = std.text.from_utf8(out.stderr) ?? ""
-        let tail = if out.truncated { "\n[output truncated]" } else { "" }
-        return "stdout:\n$so\nstderr:\n$se$tail"
-    } else if name == "read" {
-        let path = str_field(c, "path")
-        let full = resolve_path(cwd, path)
-        let text = try { std.sys.Fs.read_text(full)? } catch { std.sys.IoError { .. } => {
-            return "error: cannot read $full"
-        }, std.Malformed { .. } => {
-            return "error: $full is not valid UTF-8"
-        } }
-        let offset = u64_field(c, "offset")
-        let limit = u64_field(c, "limit")
-        return lines_slice(text, offset, limit)
-    } else if name == "write" {
-        let path = str_field(c, "path")
-        let content = str_field(c, "content")
-        let full = resolve_path(cwd, path)
-        let parent = try { std.path.parent(full)? } catch { NotFound { .. } => "" }
-        if !parent.is_empty() && parent != "/" {
-            try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => {} }
-        }
-        try { std.sys.write_text(full, content)? } catch { std.sys.IoError { .. } => {
-            return "error: cannot write $full"
-        } }
-        return "wrote ${content.len()} bytes to $full"
-    } else if name == "edit" {
-        let path = str_field(c, "path")
-        let old = str_field(c, "old")
-        let new = str_field(c, "new")
-        let full = resolve_path(cwd, path)
-        let text = try { std.sys.Fs.read_text(full)? } catch { std.sys.IoError { .. } => {
-            return "error: cannot read $full"
-        }, std.Malformed { .. } => {
-            return "error: $full is not valid UTF-8"
-        } }
-        if !text.contains(old) {
-            return "error: old string not found in $full"
-        }
-        let next = text.replace(old, new)
-        try { std.sys.write_text(full, next)? } catch { std.sys.IoError { .. } => {
-            return "error: cannot write $full"
-        } }
-        return "edited $full (replaced all occurrences)"
-    } else if name == "memory" {
-        let content = str_field(c, "content")
-        if content.is_empty() {
-            return "error: missing content"
-        }
-        if append_memory(cwd, content) {
-            return "remembered in ${memory_path(cwd)}"
-        }
-        return "error: could not write memory"
-    }
-    "error: unknown tool $name"
-}
-
-fn build_body(model: str, msgs: Vec<str>) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str("{\"model\":\"")
-    b.push_str(json_escape(model))
-    b.push_str("\",\"messages\":[")
-    let i: u64 = 0
-    while i < msgs.len() {
-        if i > 0 { b.push_str(",") }
-        let m = msgs.get_cloned(i) ?? ""
-        b.push_str(m)
-        i += 1
-    }
-    b.push_str("],\"tools\":")
-    b.push_str(tools_json())
-    b.push_str(",\"tool_choice\":\"auto\",\"stream\":false}")
-    b.to_str() ?? ""
-}
-
-fn build_body_plain(model: str, msgs: Vec<str>) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str("{\"model\":\"")
-    b.push_str(json_escape(model))
-    b.push_str("\",\"messages\":[")
-    let i: u64 = 0
-    while i < msgs.len() {
-        if i > 0 { b.push_str(",") }
-        let m = msgs.get_cloned(i) ?? ""
-        b.push_str(m)
-        i += 1
-    }
-    b.push_str("],\"stream\":false}")
-    b.to_str() ?? ""
-}
-
-fn api_error(resp: str) -> str {
-    let c = std.json.Cursor.new(std.bytes.of_str(resp))
-    if opt_field(c, "error") is .Some(e) {
-        let m = str_field(e, "message")
-        if m.is_empty() { return "unknown API error" }
-        return m
-    }
-    ""
-}
-
-fn msg_role(raw: str) -> str {
-    let c = std.json.Cursor.new(std.bytes.of_str(raw))
-    str_field(c, "role")
-}
-
-fn estimate_tokens(msgs: Vec<str>) -> u64 {
-    let total: u64 = 0
-    for m in msgs {
-        total += m.len()
-    }
-    total / 4
-}
-
-fn now_ms() -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now()
-}
-
-fn new_session_id() -> str needs { std.sys.Clock, std.sys.Process } {
-    let ms = now_ms()
-    let pid = std.sys.Process.pid()
-    "s-$ms-$pid"
-}
-
-fn session_append(path: str, raw_line: str) -> bool needs { std.sys.Fs } {
-    let cur = read_opt(path)
-    let b = std.bytes.Bytes.new()
-    b.push_str(cur)
-    b.push_str(raw_line)
-    b.push_str("\n")
-    try { std.sys.write_text(path, b.to_str() ?? "")? } catch { std.sys.IoError { .. } => {
-        return false
-    } }
-    true
-}
-
-fn session_write(path: str, msgs: Vec<str>) -> bool needs { std.sys.Fs } {
-    let b = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < msgs.len() {
-        let m = msgs.get_cloned(i) ?? ""
-        b.push_str(m)
-        b.push_str("\n")
-        i += 1
-    }
-    try { std.sys.write_text(path, b.to_str() ?? "")? } catch { std.sys.IoError { .. } => {
-        return false
-    } }
-    true
-}
-
-fn session_load(path: str) -> Vec<str> needs { std.sys.Fs } {
-    let out = Vec.new<str>()
-    let txt = read_opt(path)
-    let ls = txt.lines()
-    let i: u64 = 0
-    while i < ls.len() {
-        let l = ls.get_cloned(i) ?? ""
-        if !l.trim().is_empty() {
-            out.push(move l)
-        }
-        i += 1
-    }
-    out
-}
-
-fn write_last_session(id: str) needs { std.sys.Env, std.sys.Fs } {
-    let path = last_path()
-    let dir = "${home_dir()}/.rin"
-    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
-    try { std.sys.write_text(path, id)? } catch { std.sys.IoError { .. } => {} }
-}
-
-fn last_session_id() -> str needs { std.sys.Env, std.sys.Fs } {
-    let t = read_opt(last_path())
-    t.trim().clone()
-}
-
-fn session_ids() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    let out = Vec.new<str>()
-    let dir = sessions_dir()
-    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { return out } }
-    for e in entries {
-        if e.name.ends_with(".jsonl") {
-            out.push(move e.name.clone())
-        }
-    }
-    out
-}
-
-fn compact_messages(mut msgs: Vec<str>, model: str, api_key: str, session_id: str) -> u64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let n = msgs.len()
-    if n < 4 {
-        return 0
-    }
-    let keep: u64 = 0
-    let j: u64 = n
-    while j > 1 {
-        j -= 1
-        let m = msgs.get_cloned(j) ?? ""
-        if msg_role(m) == "user" {
-            keep = j
-            break
-        }
-    }
-    if keep <= 1 {
-        return 0
-    }
-    let tr = std.bytes.Bytes.new()
-    let i: u64 = 1
-    while i < keep && tr.len() < 80000 {
-        let m = msgs.get_cloned(i) ?? ""
-        tr.push_str(m)
-        tr.push_str("\n")
-        i += 1
-    }
-    let ctx = Vec.new<str>()
-    ctx.push(move "{\"role\":\"system\",\"content\":\"${json_escape(compact_system())}\"}")
-    let transcript = tr.to_str() ?? ""
-    ctx.push(move "{\"role\":\"user\",\"content\":\"${json_escape(transcript)}\"}")
-    let body = build_body_plain(model, ctx)
-    let resp = curl_post(CHAT_URL, api_key, body, session_id)
-    if resp.is_empty() {
-        return 0
-    }
-    let root = std.json.Cursor.new(std.bytes.of_str(resp))
-    let content = try { root.field("choices")?.index(0)?.field("message")?.field("content")?.as_str()? } catch { std.json.Bad { .. } => "" }
-    if content.is_empty() {
-        return 0
-    }
-    let out = Vec.new<str>()
-    let sys = msgs.get_cloned(0) ?? ""
-    out.push(move sys)
-    let summary_msg = "{\"role\":\"user\",\"content\":\"[Earlier conversation summary]\\n${json_escape(content)}\"}"
-    out.push(move summary_msg)
-    let k: u64 = keep
-    while k < n {
-        let m2 = msgs.get_cloned(k) ?? ""
-        out.push(move m2)
-        k += 1
-    }
-    msgs.clear()
-    let z: u64 = 0
-    while z < out.len() {
-        let m3 = out.get_cloned(z) ?? ""
-        msgs.push(move m3)
-        z += 1
-    }
-    keep - 1
-}
-
-fn run_turn(mut msgs: Vec<str>, cfg: Config, session_path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let step: u64 = 0
-    while step < cfg.max_steps {
-        if estimate_tokens(msgs) > cfg.compact_at {
-            let removed = compact_messages(mut msgs, cfg.model, cfg.api_key, cfg.session_id)
-            if removed > 0 {
-                std.sys.Stdio.eprintln("rin: compacted $removed old messages into a summary")
-                session_write(session_path, msgs)
-            }
-        }
-        let body = build_body(cfg.model, msgs)
-        let resp = curl_post(CHAT_URL, cfg.api_key, body, cfg.session_id)
-        if resp.is_empty() {
-            return 1
-        }
-        let e = api_error(resp)
-        if !e.is_empty() {
-            std.sys.Stdio.eprintln("rin: API error: $e")
-            return 1
-        }
-        let root = std.json.Cursor.new(std.bytes.of_str(resp))
-        let choice = try { root.field("choices")?.index(0)? } catch { std.json.Bad { .. } => {
-            std.sys.Stdio.eprintln("rin: unexpected response: $resp")
-            return 1
-        } }
-        let msg = try { choice.field("message")? } catch { std.json.Bad { .. } => {
-            std.sys.Stdio.eprintln("rin: response has no message")
-            return 1
-        } }
-        let rawmsg = try { std.text.from_utf8_slice(msg.raw()?)? } catch { std.json.Bad { .. } => "", std.Malformed { .. } => "" }
-        if rawmsg.is_empty() {
-            std.sys.Stdio.eprintln("rin: cannot read message")
-            return 1
-        }
-        let raw_keep = rawmsg.clone()
-        msgs.push(move rawmsg)
-        session_append(session_path, raw_keep)
-        let content = str_field(msg, "content")
-        if !content.is_empty() {
-            std.sys.Stdio.write_out("$content\n")?
-        }
-        let tcs = opt_field(msg, "tool_calls")
-        if tcs is .Some(orig) {
-            let arr = orig
-            let mut_it = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
-            while mut_it is .Some(tc) {
-                let id = str_field(tc, "id")
-                let func = opt_field(tc, "function")
-                if func is .Some(f) {
-                    let tname = str_field(f, "name")
-                    let targs = str_field(f, "arguments")
-                    std.sys.Stdio.eprintln("rin: [tool] $tname")
-                    let result = run_tool(cfg.cwd, tname, targs)
-                    let tool_msg = "{\"role\":\"tool\",\"tool_call_id\":\"${json_escape(id)}\",\"content\":\"${json_escape(result)}\"}"
-                    let tool_keep = tool_msg.clone()
-                    msgs.push(move tool_msg)
-                    session_append(session_path, tool_keep)
-                }
-                mut_it = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
-            }
-            step += 1
-        } else {
-            return 0
-        }
-    }
-    std.sys.Stdio.eprintln("rin: max steps reached (${cfg.max_steps})")
-    1
 }
 
 fn read_line(mut pending: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
@@ -694,10 +114,9 @@ fn read_line(mut pending: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio 
     }
 }
 
-fn run_repl(mut msgs: Vec<str>, cfg: Config, session_path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
-    let cur_model = cfg.model.clone()
-    std.sys.Stdio.write_out("rin ${VERSION} · model ${cur_model} · session ${cfg.session_id}\n")?
-    std.sys.Stdio.write_out("cwd ${cfg.cwd} · /help for commands · /exit to leave\n")?
+fn run_plain_repl(mut a: rin.agent.Agent) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("rin ${rin.util.VERSION} · model ${a.model} · session ${a.session.id}\n")?
+    std.sys.Stdio.write_out("cwd ${a.cwd} · /help for commands · /exit to leave\n")?
     let pending = std.bytes.Bytes.new()
     loop {
         std.sys.Stdio.write_out("rin> ")?
@@ -715,13 +134,12 @@ fn run_repl(mut msgs: Vec<str>, cfg: Config, session_path: str) -> u8 needs { st
             break
         }
         if t == "/help" {
-            std.sys.Stdio.write_out(repl_help())?
+            std.sys.Stdio.write_out(plain_help())?
             continue
         }
         if t == "/compact" {
-            let removed = compact_messages(mut msgs, cur_model, cfg.api_key, cfg.session_id)
+            let removed = a.compact()
             if removed > 0 {
-                session_write(session_path, msgs)
                 std.sys.Stdio.write_out("compacted $removed old messages into a summary\n")?
             } else {
                 std.sys.Stdio.write_out("nothing to compact\n")?
@@ -729,13 +147,12 @@ fn run_repl(mut msgs: Vec<str>, cfg: Config, session_path: str) -> u8 needs { st
             continue
         }
         if t == "/new" {
-            msgs.clear()
-            msgs.push(move "{\"role\":\"system\",\"content\":\"${json_escape(system_prompt(cfg.cwd, load_memory(cfg.cwd)))}\"}")
-            std.sys.Stdio.write_out("new session $session_path\n")?
+            a.reset()
+            std.sys.Stdio.write_out("new conversation context started\n")?
             continue
         }
         if t == "/sessions" {
-            let ids = session_ids()
+            let ids = rin.session.ids(a.home)
             if ids.len() == 0 {
                 std.sys.Stdio.write_out("(no sessions yet)\n")?
             } else {
@@ -746,7 +163,7 @@ fn run_repl(mut msgs: Vec<str>, cfg: Config, session_path: str) -> u8 needs { st
             continue
         }
         if t == "/memory" {
-            let mem = load_memory(cfg.cwd)
+            let mem = a.memory.load()
             if mem.is_empty() {
                 std.sys.Stdio.write_out("(no memory)\n")?
             } else {
@@ -755,19 +172,19 @@ fn run_repl(mut msgs: Vec<str>, cfg: Config, session_path: str) -> u8 needs { st
             continue
         }
         if t.starts_with("/model ") {
-            let new_m = t.replace("/model ", "").trim()
-            if new_m.is_empty() {
+            let m = t.replace("/model ", "").trim().clone()
+            if m.is_empty() {
                 std.sys.Stdio.write_out("usage: /model <id>\n")?
             } else {
-                cur_model = new_m.clone()
-                std.sys.Stdio.write_out("model -> $cur_model\n")?
+                a.model = m.clone()
+                std.sys.Stdio.write_out("model -> $m\n")?
             }
             continue
         }
         if t.starts_with("/note ") {
-            let note = t.replace("/note ", "").trim()
-            if append_memory(cfg.cwd, note) {
-                std.sys.Stdio.write_out("noted in ${memory_path(cfg.cwd)}\n")?
+            let note = t.replace("/note ", "").trim().clone()
+            if a.memory.append(note) {
+                std.sys.Stdio.write_out("noted in ${a.memory.project_path()}\n")?
             } else {
                 std.sys.Stdio.write_out("could not write memory\n")?
             }
@@ -777,19 +194,15 @@ fn run_repl(mut msgs: Vec<str>, cfg: Config, session_path: str) -> u8 needs { st
             std.sys.Stdio.write_out("unknown command; /help lists commands\n")?
             continue
         }
-        let user_msg = "{\"role\":\"user\",\"content\":\"${json_escape(t)}\"}"
-        let user_keep = user_msg.clone()
-        msgs.push(move user_msg)
-        session_append(session_path, user_keep)
-        let turn_cfg = Config {
-            model: cur_model.clone(),
-            cwd: cfg.cwd.clone(),
-            max_steps: cfg.max_steps,
-            api_key: cfg.api_key.clone(),
-            compact_at: cfg.compact_at,
-            session_id: cfg.session_id.clone(),
+        a.append_user(t.clone())
+        let out = Vec.new<str>()
+        let code = a.run_turn(mut out)
+        let i: u64 = 0
+        while i < out.len() {
+            let l = out.get_cloned(i) ?? ""
+            std.sys.Stdio.write_out("$l\n")?
+            i += 1
         }
-        let code = run_turn(mut msgs, turn_cfg, session_path)?
         if code != 0 {
             std.sys.Stdio.eprintln("rin: turn ended with status $code")
         }
@@ -799,17 +212,18 @@ fn run_repl(mut msgs: Vec<str>, cfg: Config, session_path: str) -> u8 needs { st
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let args = std.os.args()
-    let model = std.sys.Env.var("RIN_MODEL") ?? DEFAULT_MODEL
+    let home = home_dir()
+    let mut_model = std.sys.Env.var("RIN_MODEL") ?? rin.util.DEFAULT_MODEL
     let mut_cwd = current_dir()
-    let mut_max: u64 = DEFAULT_MAX_STEPS
-    let mut_compact: u64 = std.num.parse_u64(std.sys.Env.var("RIN_COMPACT_AT") ?? "") ?? DEFAULT_COMPACT_AT
-    let mut_model = model
+    let mut_max: u64 = rin.util.DEFAULT_MAX_STEPS
+    let mut_compact: u64 = std.num.parse_u64(std.sys.Env.var("RIN_COMPACT_AT") ?? "") ?? rin.util.DEFAULT_COMPACT_AT
     let mut_prompt = ""
     let mut_help = false
     let mut_version = false
     let mut_mode = "run"
     let mut_session = ""
     let mut_continue = false
+    let mut_plain = false
     let positional = Vec.new<str>()
     let i: u64 = 0
     while i < args.len() {
@@ -831,16 +245,18 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         } else if a == "--max-steps" {
             i += 1
             let raw = args.get_cloned(i) ?? ""
-            mut_max = std.num.parse_u64(raw) ?? DEFAULT_MAX_STEPS
+            mut_max = std.num.parse_u64(raw) ?? rin.util.DEFAULT_MAX_STEPS
         } else if a == "--compact-at" {
             i += 1
             let raw = args.get_cloned(i) ?? ""
-            mut_compact = std.num.parse_u64(raw) ?? DEFAULT_COMPACT_AT
+            mut_compact = std.num.parse_u64(raw) ?? rin.util.DEFAULT_COMPACT_AT
         } else if a == "-c" || a == "--continue" {
             mut_continue = true
         } else if a == "--session" {
             i += 1
             mut_session = args.get_cloned(i) ?? ""
+        } else if a == "--plain" {
+            mut_plain = true
         } else if a == "-p" {
             i += 1
             mut_prompt = args.get_cloned(i) ?? ""
@@ -856,7 +272,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         return 0
     }
     if mut_version {
-        std.sys.Stdio.write_out("rin $VERSION\n")?
+        std.sys.Stdio.write_out("rin ${rin.util.VERSION}\n")?
         return 0
     }
     if !positional.is_empty() {
@@ -864,11 +280,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         if mut_prompt.is_empty() { mut_prompt = joined } else { mut_prompt = "${mut_prompt} ${joined}" }
     }
     if mut_mode == "sessions" {
-        let ids = session_ids()
+        let ids = rin.session.ids(home)
         if ids.len() == 0 {
             std.sys.Stdio.write_out("(no sessions yet)\n")?
         } else {
-            let last = last_session_id()
+            let last = rin.session.last_id(home)
             for id in ids {
                 let bare = id.replace(".jsonl", "")
                 if bare == last {
@@ -880,139 +296,67 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
         return 0
     }
-    let key_opt = api_key()
+    let key_opt = api_key(home)
     if key_opt is .None {
         std.sys.Stdio.eprintln("rin: OPENCODE_GO_API_KEY is not set (or ~/.atlasr/opencode_go.key missing)")
         return 1
     }
     let key = key_opt.unwrap_or("")
     if mut_mode == "models" {
-        let raw = curl_models(key)
-        if raw.is_empty() { return 1 }
+        let p = rin.provider.Provider.new(key, "models")
+        let raw = p.models_json()
+        if raw.is_empty() {
+            std.sys.Stdio.eprintln("rin: could not fetch models")
+            return 1
+        }
         std.sys.Stdio.write_out("$raw\n")?
         return 0
     }
-    try { std.sys.Fs.make_dir_all(sessions_dir())? } catch { std.sys.IoError { .. } => {} }
     let mut_id = mut_session
     if mut_id.is_empty() && mut_continue {
-        mut_id = last_session_id()
+        mut_id = rin.session.last_id(home)
     }
     if !mut_id.is_empty() && mut_id.contains("/") {
         std.sys.Stdio.eprintln("rin: invalid session id")
         return 1
     }
     if mut_id.is_empty() {
-        mut_id = new_session_id()
+        mut_id = rin.util.now_id()
     }
-    let spath = session_path_for(mut_id)
-    let msgs = session_load(spath)
-    if msgs.len() == 0 {
-        msgs.push(move "{\"role\":\"system\",\"content\":\"${json_escape(system_prompt(mut_cwd, load_memory(mut_cwd)))}\"}")
-        session_write(spath, msgs)
+    let sess = rin.session.Session.of(home, mut_id)
+    sess.ensure_dir()
+    sess.mark_last()
+    let loaded = sess.load()
+    let mut_agent = rin.agent.Agent.new(mut_cwd, home, mut_model, key, sess, mut_max, mut_compact)
+    if loaded.len() > 0 {
+        mut_agent.msgs = loaded
     }
-    write_last_session(mut_id)
-    let cfg = Config {
-        model: mut_model,
-        cwd: mut_cwd,
-        max_steps: mut_max,
-        api_key: key,
-        compact_at: mut_compact,
-        session_id: mut_id.clone(),
-    }
+    mut_agent.init()
     if mut_prompt.trim().is_empty() {
-        return run_repl(mut msgs, cfg, spath)?
+        if mut_plain {
+            return run_plain_repl(mut mut_agent)?
+        }
+        return provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+            rin.tui_app.run(mut mut_agent)
+        }
     }
-    let user_msg = "{\"role\":\"user\",\"content\":\"${json_escape(mut_prompt.trim().clone())}\"}"
-    let user_keep = user_msg.clone()
-    msgs.push(move user_msg)
-    session_append(spath, user_keep)
-    let code = run_turn(mut msgs, cfg, spath)?
-    if code == 0 && msgs.len() > 0 {
-        std.sys.Stdio.eprintln("rin: session $mut_id (rin -c to continue)")
+    mut_agent.append_user(mut_prompt.trim().clone())
+    let out = Vec.new<str>()
+    let code = mut_agent.run_turn(mut out)
+    let oi: u64 = 0
+    while oi < out.len() {
+        let l = out.get_cloned(oi) ?? ""
+        std.sys.Stdio.write_out("$l\n")?
+        oi += 1
+    }
+    if code == 0 {
+        std.sys.Stdio.eprintln("rin: session ${mut_id} (rin -c to continue)")
     }
     code
 }
 
-test "json_escape escapes quotes and newlines" {
-    let got = json_escape("a\"b\nc")
-    assert got == "a\\\"b\\nc"
-}
-
-test "json_escape keeps utf8 bytes" {
-    let got = json_escape("สวัสดี")
-    assert got == "สวัสดี"
-}
-
-test "lines_slice takes a window" {
-    let text = "a\nb\nc\nd"
-    assert lines_slice(text, 0, 0) == text
-    assert lines_slice(text, 2, 2) == "b\nc"
-    assert lines_slice(text, 1, 1) == "a"
-    assert lines_slice(text, 9, 5) == ""
-}
-
-test "resolve_path joins and passes absolute paths" {
-    assert resolve_path("/work", "src/a.ts") == "/work/src/a.ts"
-    assert resolve_path("/work/", "src/a.ts") == "/work/src/a.ts"
-    assert resolve_path("/work", "/etc/hosts") == "/etc/hosts"
-    assert resolve_path("", "a.ts") == "a.ts"
-}
-
-test "tools_json lists the five tools" {
-    let j = tools_json()
-    assert j.contains("\"name\":\"bash\"")
-    assert j.contains("\"name\":\"read\"")
-    assert j.contains("\"name\":\"write\"")
-    assert j.contains("\"name\":\"edit\"")
-    assert j.contains("\"name\":\"memory\"")
-}
-
-test "build_body embeds model and messages" {
-    let msgs = Vec.new<str>()
-    msgs.push(move "{\"role\":\"user\",\"content\":\"hi\"}")
-    let body = build_body("deepseek-v4.1-flash", msgs)
-    assert body.starts_with("{\"model\":\"deepseek-v4.1-flash\",\"messages\":[")
-    assert body.contains("\"tools\":[")
-    assert body.ends_with("\"stream\":false}")
-}
-
-test "build_body_plain omits tools" {
-    let msgs = Vec.new<str>()
-    msgs.push(move "{\"role\":\"user\",\"content\":\"hi\"}")
-    let body = build_body_plain("m", msgs)
-    assert !body.contains("\"tools\"")
-    assert body.ends_with("\"stream\":false}")
-}
-
-test "api_error reads a message" {
-    let e = api_error("{\"error\":{\"message\":\"bad key\"}}")
-    assert e == "bad key"
-    assert api_error("{\"choices\":[]}") == ""
-}
-
-test "msg_role reads role" {
-    assert msg_role("{\"role\":\"user\",\"content\":\"hi\"}") == "user"
-    assert msg_role("{\"role\":\"tool\",\"content\":\"x\"}") == "tool"
-    assert msg_role("{}") == ""
-}
-
-test "estimate_tokens divides length by four" {
-    let msgs = Vec.new<str>()
-    msgs.push(move "{\"role\":\"user\",\"content\":\"hi\"}")
-    let t = estimate_tokens(msgs)
-    assert t == 7
-}
-
-test "memory_path joins RIN.md" {
-    assert memory_path("/work") == "/work/RIN.md"
-    assert memory_path("/work/") == "/work/RIN.md"
-    assert memory_path(".") == "RIN.md"
-}
-
-test "system_prompt includes working directory and memory" {
-    let p = system_prompt("/work", "remember: prefers tabs")
-    assert p.contains("/work")
-    assert p.contains("prefers tabs")
-    let q = system_prompt("/work", "")
-    assert !q.contains("Project memory")
+test "usage mentions tui and plain" {
+    let u = usage()
+    assert u.contains("--plain")
+    assert u.contains("--session")
 }

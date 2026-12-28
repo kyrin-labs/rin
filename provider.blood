@@ -1,0 +1,53 @@
+namespace rin.provider
+
+/// OpenCode Go provider: HTTP through curl, one chat endpoint + one models endpoint.
+pub struct Provider {
+    pub api_key: str,
+    pub session_id: str,
+    pub client: str,
+}
+
+pub fn Provider.new(api_key: str, session_id: str) -> Provider {
+    Provider { api_key: api_key.clone(), session_id: session_id.clone(), client: "rin" }
+}
+
+pub fn tmp_path() -> str needs { std.sys.Env, std.sys.Process } {
+    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    "$dir/rin-req-$pid.json"
+}
+
+pub fn Provider.post(p: Provider, body: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let tmp = rin.provider.tmp_path()
+    try { std.sys.write_text(tmp, body)? } catch { std.sys.IoError { .. } => {
+        return ""
+    } }
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: ["-sS", "--max-time", "600", "-H", "Content-Type: application/json", "-H", "Authorization: Bearer ${p.api_key}", "-H", "x-opencode-session: ${p.session_id}", "-H", "x-opencode-client: ${p.client}", "--data-binary", "@$tmp", rin.util.CHAT_URL],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let out = try { std.sys.run_bytes(cmd, 16_000_000)? } catch { std.sys.IoError { .. } => {
+        return ""
+    } }
+    try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => {} }
+    std.text.from_utf8(out.stdout) ?? ""
+}
+
+pub fn Provider.models_json(p: Provider) -> str needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: ["-sS", "--max-time", "60", "-H", "Authorization: Bearer ${p.api_key}", rin.util.MODELS_URL],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let out = try { std.sys.run_bytes(cmd, 8_000_000)? } catch { std.sys.IoError { .. } => {
+        return ""
+    } }
+    std.text.from_utf8(out.stdout) ?? ""
+}

@@ -1,0 +1,192 @@
+namespace rin.util
+
+pub const VERSION: str = "0.3.0"
+pub const BASE_URL: str = "https://opencode.ai/inference/go"
+pub const CHAT_URL: str = "https://opencode.ai/inference/go/v1/chat/completions"
+pub const MODELS_URL: str = "https://opencode.ai/inference/go/v1/models"
+pub const DEFAULT_MODEL: str = "deepseek-v4.1-flash"
+pub const DEFAULT_MAX_STEPS: u64 = 30
+pub const DEFAULT_COMPACT_AT: u64 = 100000
+pub const OUTPUT_LIMIT: u64 = 60000
+
+pub fn json_escape(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) {
+        if c == 34 {
+            b.push_str("\\\"")
+        } else if c == 92 {
+            b.push_str("\\\\")
+        } else if c == 10 {
+            b.push_str("\\n")
+        } else if c == 13 {
+            b.push_str("\\r")
+        } else if c == 9 {
+            b.push_str("\\t")
+        } else if c < 32 {
+            b.push_byte(32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+pub fn opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn str_field(c: std.json.Cursor, key: str) -> str {
+    try { c.field(key)?.as_str()? } catch { std.json.Bad { .. } => "" }
+}
+
+pub fn u64_field(c: std.json.Cursor, key: str) -> u64 {
+    try { c.field(key)?.as_u64()? } catch { std.json.Bad { .. } => 0 }
+}
+
+pub fn api_error(resp: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(resp))
+    if opt_field(c, "error") is .Some(e) {
+        let m = str_field(e, "message")
+        if m.is_empty() { return "unknown API error" }
+        return m
+    }
+    ""
+}
+
+pub fn resolve_path(cwd: str, path: str) -> str {
+    if path.starts_with("/") {
+        path.clone()
+    } else if cwd == "" || cwd == "." {
+        path.clone()
+    } else if cwd.ends_with("/") {
+        "$cwd$path"
+    } else {
+        "$cwd/$path"
+    }
+}
+
+pub fn lines_slice(text: str, offset: u64, limit: u64) -> str {
+    if offset <= 1 && limit == 0 {
+        return text.clone()
+    }
+    let lines = text.lines()
+    let start: u64 = if offset > 1 { offset - 1 } else { 0 }
+    let end: u64 = lines.len()
+    if limit > 0 && start + limit < end {
+        end = start + limit
+    }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < end && i < lines.len() {
+        if i > start { b.push_str("\n") }
+        let line = lines.get_cloned(i) ?? ""
+        b.push_str(line)
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+pub fn read_opt(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+}
+
+pub fn estimate_tokens(msgs: Vec<str>) -> u64 {
+    let total: u64 = 0
+    for m in msgs {
+        total += m.len()
+    }
+    total / 4
+}
+
+pub fn now_id() -> str needs { std.sys.Clock, std.sys.Process } {
+    let ms = std.sys.Clock.now()
+    let pid = std.sys.Process.pid()
+    "s-$ms-$pid"
+}
+
+pub fn wrap_lines(text: str, width: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let w: u64 = if width < 20 { 20 } else { width }
+    let paras = text.split("\n")
+    let pi: u64 = 0
+    while pi < paras.len() {
+        let para = paras.get_cloned(pi) ?? ""
+        if para.is_empty() {
+            out.push(move "")
+        } else {
+            let limit = para.len()
+            let start: u64 = 0
+            while start < limit {
+                let br = ui.tokens.wrap_break(para, start, limit, w)
+                let endb = br.end
+                let nxt = br.next
+                if endb <= start {
+                    let rest = para[start..limit].clone()
+                    out.push(move rest)
+                    break
+                }
+                let piece = para[start..endb].clone()
+                out.push(move piece)
+                if nxt <= start || nxt >= limit {
+                    break
+                }
+                start = nxt
+            }
+        }
+        pi += 1
+    }
+    out
+}
+
+test "json_escape escapes quotes and newlines" {
+    let got = json_escape("a\"b\nc")
+    assert got == "a\\\"b\\nc"
+}
+
+test "json_escape keeps utf8 bytes" {
+    let got = json_escape("สวัสดี")
+    assert got == "สวัสดี"
+}
+
+test "lines_slice takes a window" {
+    let text = "a\nb\nc\nd"
+    assert lines_slice(text, 0, 0) == text
+    assert lines_slice(text, 2, 2) == "b\nc"
+    assert lines_slice(text, 1, 1) == "a"
+    assert lines_slice(text, 9, 5) == ""
+}
+
+test "resolve_path joins and passes absolute paths" {
+    assert resolve_path("/work", "src/a.ts") == "/work/src/a.ts"
+    assert resolve_path("/work/", "src/a.ts") == "/work/src/a.ts"
+    assert resolve_path("/work", "/etc/hosts") == "/etc/hosts"
+    assert resolve_path("", "a.ts") == "a.ts"
+}
+
+test "api_error reads a message" {
+    let e = api_error("{\"error\":{\"message\":\"bad key\"}}")
+    assert e == "bad key"
+    assert api_error("{\"choices\":[]}") == ""
+}
+
+test "str_field and opt_field read json" {
+    let c = std.json.Cursor.new(std.bytes.of_str("{\"role\":\"user\",\"n\":3}"))
+    assert str_field(c, "role") == "user"
+    assert u64_field(c, "n") == 3
+    assert str_field(c, "missing") == ""
+}
+
+test "estimate_tokens divides length by four" {
+    let msgs = Vec.new<str>()
+    msgs.push(move "{\"role\":\"user\",\"content\":\"hi\"}")
+    let t = estimate_tokens(msgs)
+    assert t == 7
+}
+
+test "wrap_lines wraps long text and keeps paragraph breaks" {
+    let ls = wrap_lines("hello world this is a long line for wrapping\n\nnext", 16)
+    assert ls.len() >= 3
+    for l in ls {
+        assert l.len() <= 20
+    }
+}
