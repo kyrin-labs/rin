@@ -6,6 +6,24 @@ A coding agent CLI written in [Blood](https://blood-lang.org) — one binary, a 
 disk, project memory is loaded automatically, repo skills (Agent Skills `SKILL.md`) are
 auto-detected, and long conversations are compacted using a calibrated tokenizer.
 
+## Install (Linux & macOS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kyrin-labs/rin/main/install.sh | sh
+```
+
+The installer:
+- installs the Blood `0.0.22` toolchain into `~/.blood` when it is missing (override with
+  `BLOOD_HOME`, `BLOOD_VERSION`),
+- checks for `clang` (Xcode Command Line Tools on macOS: `xcode-select --install`; on Linux:
+  `apt install clang` / `dnf install clang` / `pacman -S clang`),
+- downloads the source, runs `blood pkg fetch`, builds `rin`, and installs the single binary to
+  `~/.local/bin/rin` (source kept in `~/.local/share/rin`),
+- prints the `PATH` line if `~/.local/bin` is not on `PATH`.
+
+Env overrides: `RIN_VERSION` (branch or tag, default `main`), `RIN_PREFIX`, `RIN_BIN_DIR`,
+`RIN_DATA_DIR`, `BLOOD_HOME`, `BLOOD_CC`.
+
 ## Provider (copied from AtlasR)
 
 | what | value |

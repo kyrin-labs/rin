@@ -5,6 +5,21 @@ coding agent แบบ CLI ที่เขียนด้วยภาษา [Blo
 **ไม่มี permission gate**, provider เดียว: **OpenCode Go** · session เก็บลงดิสก์, memory ของโปรเจกต์โหลดอัตโนมัติ
 บทสนทนายาวถูก compact ด้วย tokenizer ที่คาลิเบรตจาก usage จริง และ auto-detect skills (`SKILL.md`) ใน repo
 
+## ติดตั้ง (Linux & macOS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kyrin-labs/rin/main/install.sh | sh
+```
+
+สคริปต์จะ:
+- ติดตั้ง Blood `0.0.22` ลง `~/.blood` ให้ถ้ายังไม่มี (กำหนดเองได้ด้วย `BLOOD_HOME`, `BLOOD_VERSION`)
+- ตรวจว่ามี `clang` (macOS: `xcode-select --install`; Linux: `apt install clang` / `dnf install clang` / `pacman -S clang`)
+- ดาวน์โหลดซอร์ส, รัน `blood pkg fetch`, build `rin` และลง binary เดี่ยวที่ `~/.local/bin/rin` (ซอร์สเก็บที่ `~/.local/share/rin`)
+- บอกบรรทัด `PATH` ถ้า `~/.local/bin` ยังไม่อยู่ใน PATH
+
+ตัวแปรปรับแต่ง: `RIN_VERSION` (branch หรือ tag, default `main`), `RIN_PREFIX`, `RIN_BIN_DIR`,
+`RIN_DATA_DIR`, `BLOOD_HOME`, `BLOOD_CC`
+
 ## Provider (คัดจาก AtlasR)
 
 | อะไร | ค่า |
