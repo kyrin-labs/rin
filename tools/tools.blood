@@ -22,6 +22,32 @@ pub fn Tools.specs() -> str {
 """
 }
 
+/// Short one-line summary of tool arguments for the transcript.
+pub fn summarize(name: str, args_json: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(args_json))
+    let raw = if name == "bash" {
+        rin.util.str_field(c, "command")
+    } else if name == "read" || name == "write" || name == "edit" {
+        rin.util.str_field(c, "path")
+    } else if name == "memory" {
+        rin.util.str_field(c, "content")
+    } else {
+        ""
+    }
+    let flat = raw.replace("\n", " ").replace("\t", " ").trim().clone()
+    if flat.is_empty() {
+        return ""
+    }
+    if flat.len() <= 64 {
+        return flat.clone()
+    }
+    let mut_n: u64 = 64
+    while mut_n > 0 && (flat.byte(mut_n) & 0xC0) == 0x80 {
+        mut_n -= 1
+    }
+    "${flat[0..mut_n]}…"
+}
+
 pub fn Tools.run(t: Tools, name: str, args_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let c = std.json.Cursor.new(std.bytes.of_str(args_json))
     if name == "bash" {

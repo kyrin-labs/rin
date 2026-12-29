@@ -10,5 +10,6 @@ test "draw shows header, entries and streamed buffer" {
     ta.draw { mut v => draw(mut app, mut v) }
     assert ta.contains("hello tui")
     assert ta.contains("streamed words")
-    assert ta.contains("Rin ${rin.util.VERSION}")
+    assert ta.contains("Rin")
+    assert ta.contains(rin.util.VERSION)
 }

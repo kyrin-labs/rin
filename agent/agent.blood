@@ -258,7 +258,12 @@ pub fn Agent.consume_raw(mut a: Agent, rawmsg: str, mut out: Vec<str>) -> u8 nee
         let id = ids.get_cloned(i) ?? ""
         let tname = names.get_cloned(i) ?? ""
         let targs = args_list.get_cloned(i) ?? ""
-        out.push(move "[tool] $tname")
+        let detail = rin.tools.summarize(tname, targs)
+        if detail.is_empty() {
+            out.push(move "[tool] $tname")
+        } else {
+            out.push(move "[tool] $tname  $detail")
+        }
         let result = a.tools.run(tname, targs)
         let tool_msg = "{\"role\":\"tool\",\"tool_call_id\":\"${rin.util.json_escape(id)}\",\"content\":\"${rin.util.json_escape(result)}\"}"
         let tool_keep = tool_msg.clone()

@@ -13,6 +13,8 @@ pub struct App {
     pub input: tui.TextInputState,
     pub entries: Vec<str>,
     pub transcript: Vec<str>,
+    /// Line style per transcript line (K_* constants).
+    pub tkind: Vec<u8>,
     pub status: str,
     pub scroll: u64,
     pub width: u64,
@@ -21,6 +23,28 @@ pub struct App {
     pub phase: u64,
     pub stream_buf: str,
     pub req_path: str,
+    pub skills: u64,
+}
+
+const K_ASSIST: u8 = 0
+const K_USER: u8 = 1
+const K_TOOL: u8 = 2
+const K_ERROR: u8 = 3
+const K_SYS: u8 = 4
+const K_CODE: u8 = 5
+const K_BLANK: u8 = 6
+const K_HEAD: u8 = 7
+const K_USER_CONT: u8 = 8
+const K_TOOL_CONT: u8 = 9
+const K_ERROR_CONT: u8 = 10
+const K_HEAD_CONT: u8 = 11
+const K_SYS_CONT: u8 = 12
+
+/// One inline markdown fragment.
+pub struct Seg {
+    pub text: str,
+    pub bold: bool,
+    pub code: bool,
 }
 
 fn help_text() -> str {
@@ -45,6 +69,7 @@ pub fn App.new(agent: rin.agent.Agent, req_path: str) -> App {
         input: tui.TextInputState.single_line(),
         entries: Vec.new<str>(),
         transcript: Vec.new<str>(),
+        tkind: Vec.new<u8>(),
         status: "ready",
         scroll: 0,
         width: 92,
@@ -52,20 +77,111 @@ pub fn App.new(agent: rin.agent.Agent, req_path: str) -> App {
         phase: 0,
         stream_buf: "",
         req_path: req_path.clone(),
+        skills: 0,
+    }
+}
+
+fn kind_of_entry(e: str) -> u8 {
+    if e.starts_with("you> ") {
+        K_USER
+    } else if e.starts_with("[tool] ") {
+        K_TOOL
+    } else if e.starts_with("error: ") {
+        K_ERROR
+    } else if e.starts_with("[compacted") || e.starts_with("resumed session") || e.starts_with("skills detected") || e.starts_with("Rin ") || e.starts_with("new conversation") || e.starts_with("nothing to compact") || e.starts_with("model ->") || e.starts_with("noted in") || e.starts_with("could not") {
+        K_SYS
+    } else {
+        K_ASSIST
+    }
+}
+
+fn push_wrapped(mut s: App, text: str, width: u64, first_kind: u8, cont_kind: u8) {
+    let w = if width < 20 { 20 } else { width }
+    let wrapped = rin.util.wrap_lines(text, w)
+    let j: u64 = 0
+    while j < wrapped.len() {
+        let l = wrapped.get_cloned(j) ?? ""
+        s.transcript.push(move l)
+        if j == 0 {
+            s.tkind.push(first_kind)
+        } else {
+            s.tkind.push(cont_kind)
+        }
+        j += 1
     }
 }
 
 pub fn App.rebuild(mut s: App) {
     s.transcript.clear()
+    s.tkind.clear()
     let i: u64 = 0
     while i < s.entries.len() {
         let e = s.entries.get_cloned(i) ?? ""
-        let wrapped = rin.util.wrap_lines(e, s.width)
-        let j: u64 = 0
-        while j < wrapped.len() {
-            let l = wrapped.get_cloned(j) ?? ""
-            s.transcript.push(move l)
-            j += 1
+        if i > 0 {
+            s.transcript.push(move "")
+            s.tkind.push(K_BLANK)
+        }
+        let k = kind_of_entry(e.clone())
+        if k == K_USER {
+            let content = e[5..e.len()].clone()
+            push_wrapped(mut s, content, s.width - 2, K_USER, K_USER_CONT)
+        } else if k == K_TOOL {
+            let content = e[7..e.len()].clone()
+            push_wrapped(mut s, content, s.width - 2, K_TOOL, K_TOOL_CONT)
+        } else if k == K_ERROR {
+            let content = e[7..e.len()].clone()
+            push_wrapped(mut s, content, s.width - 2, K_ERROR, K_ERROR_CONT)
+        } else if k == K_SYS {
+            push_wrapped(mut s, e, s.width - 2, K_SYS, K_SYS_CONT)
+        } else {
+            let lines = e.split("\n")
+            let in_code = false
+            let li: u64 = 0
+            while li < lines.len() {
+                let raw = lines.get_cloned(li) ?? ""
+                let tr = raw.trim()
+                if tr.starts_with("```") {
+                    in_code = !in_code
+                    li += 1
+                    continue
+                }
+                if tr.is_empty() {
+                    li += 1
+                    continue
+                }
+                if in_code {
+                    push_wrapped(mut s, raw.clone(), s.width - 4, K_CODE, K_CODE)
+                } else if tr.starts_with("# ") || tr.starts_with("## ") || tr.starts_with("### ") || tr.starts_with("#### ") {
+                    let t2 = tr.clone()
+                    while t2.starts_with("#") {
+                        t2 = t2[1..t2.len()].clone()
+                    }
+                    push_wrapped(mut s, t2.trim().clone(), s.width, K_HEAD, K_HEAD_CONT)
+                } else {
+                    let core = raw.trim().clone()
+                    let pre = list_prefix(core.clone())
+                    if !pre.is_empty() {
+                        let rest = core[pre.len()..core.len()].clone()
+                        let cw = s.width - pre.len()
+                        let cww = if cw < 20 { 20 } else { cw }
+                        let wr = rin.util.wrap_lines(rest, cww)
+                        let wj: u64 = 0
+                        while wj < wr.len() {
+                            let part = wr.get_cloned(wj) ?? ""
+                            if wj == 0 {
+                                s.transcript.push("${pre}${part}")
+                            } else {
+                                s.transcript.push("${spaces_of(pre.len())}${part}")
+                            }
+                            s.tkind.push(K_ASSIST)
+                            wj += 1
+                        }
+                    } else {
+                        push_wrapped(mut s, raw, s.width, K_ASSIST, K_ASSIST)
+                    }
+                }
+                li += 1
+            }
         }
         i += 1
     }
@@ -74,13 +190,28 @@ pub fn App.rebuild(mut s: App) {
 pub fn App.push_entry(mut s: App, text: str) {
     let e = text.clone()
     s.entries.push(move e)
-    let wrapped = rin.util.wrap_lines(text, s.width)
-    let j: u64 = 0
-    while j < wrapped.len() {
-        let l = wrapped.get_cloned(j) ?? ""
-        s.transcript.push(move l)
-        j += 1
+    s.rebuild()
+}
+
+fn spaces_of(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        b.push_str(" ")
+        i += 1
     }
+    b.to_str() ?? ""
+}
+
+fn list_prefix(s: str) -> str {
+    if s.starts_with("- ") || s.starts_with("* ") {
+        return s[0..2].clone()
+    }
+    let ne = numbered_end(s)
+    if ne > 0 {
+        return s[0..ne].clone()
+    }
+    ""
 }
 
 fn push_out(mut s: App, mut out: Vec<str>) {
@@ -215,6 +346,235 @@ fn handle_done(mut s: App, raw: str, error: str, prompt_tokens: u64) needs { std
     }
 }
 
+fn find_dd(s: str, from: u64) -> u64 {
+    let i = from
+    while i + 1 < s.len() {
+        if s.byte(i) == 42 && s.byte(i + 1) == 42 {
+            return i
+        }
+        i += 1
+    }
+    0
+}
+
+fn find_bt(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == 96 {
+            return i
+        }
+        i += 1
+    }
+    0
+}
+
+fn md_segments(text: str) -> Vec<Seg> {
+    let out = Vec.new<Seg>()
+    let buf = std.bytes.Bytes.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 42 && i + 1 < n && text.byte(i + 1) == 42 {
+            let close = find_dd(text, i + 2)
+            if close > 0 {
+                if buf.len() > 0 {
+                    let t0 = buf.to_str() ?? ""
+                    let s0 = Seg { text: t0, bold: false, code: false }
+                    out.push(move s0)
+                    buf.clear()
+                }
+                let mid = text[i + 2..close].clone()
+                let s1 = Seg { text: mid, bold: true, code: false }
+                out.push(move s1)
+                i = close + 2
+                continue
+            }
+        }
+        if b == 96 {
+            let close2 = find_bt(text, i + 1)
+            if close2 > 0 {
+                if buf.len() > 0 {
+                    let t1 = buf.to_str() ?? ""
+                    let s2 = Seg { text: t1, bold: false, code: false }
+                    out.push(move s2)
+                    buf.clear()
+                }
+                let mid2 = text[i + 1..close2].clone()
+                let s3 = Seg { text: mid2, bold: false, code: true }
+                out.push(move s3)
+                i = close2 + 1
+                continue
+            }
+        }
+        buf.push_byte(b)
+        i += 1
+    }
+    if buf.len() > 0 {
+        let t2 = buf.to_str() ?? ""
+        let s4 = Seg { text: t2, bold: false, code: false }
+        out.push(move s4)
+    }
+    out
+}
+
+fn numbered_end(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && i < 4 && s.byte(i) >= 48 && s.byte(i) <= 57 {
+        i += 1
+    }
+    if i > 0 && i + 1 < s.len() && s.byte(i) == 46 && s.byte(i + 1) == 32 {
+        return i + 2
+    }
+    0
+}
+
+fn render_segs(mut v: tui.View<Msg>, th: tui.Theme, segs: Vec<Seg>) {
+    let i: u64 = 0
+    while i < segs.len() {
+        if segs.get_cloned(i) is .Some(sg) {
+            if !sg.text.is_empty() {
+                if sg.code {
+                    v.span(sg.text.clone(), tui.Style { foreground: th.link.foreground, background: th.sunken })
+                } else if sg.bold {
+                    v.span(sg.text.clone(), tui.Style { foreground: th.text.foreground, bold: true })
+                } else {
+                    v.span(sg.text.clone(), tui.Style { foreground: th.text.foreground })
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fn paint_row(mut v: tui.View<Msg>, th: tui.Theme, kind: u8, text: str) {
+    if kind == K_BLANK {
+        v.text("")
+        return
+    }
+    if kind == K_USER || kind == K_USER_CONT {
+        v.rich(tui.TextOptions {}) { mut v =>
+            if kind == K_USER {
+                v.span("› ", tui.Style { foreground: th.accent.foreground, bold: true })
+            } else {
+                v.span("  ", tui.Style {})
+            }
+            v.span(text.clone(), tui.Style { foreground: th.text.foreground, bold: true })
+        }
+        return
+    }
+    if kind == K_TOOL_CONT {
+        v.rich(tui.TextOptions {}) { mut v =>
+            v.span("  ", tui.Style {})
+            v.span(text.clone(), tui.Style { foreground: th.faint.foreground })
+        }
+        return
+    }
+    if kind == K_ERROR_CONT {
+        v.rich(tui.TextOptions {}) { mut v =>
+            v.span("  ", tui.Style {})
+            v.span(text.clone(), tui.Style { foreground: th.danger.foreground })
+        }
+        return
+    }
+    if kind == K_HEAD_CONT {
+        v.text(text.clone(), tui.TextOptions { foreground: th.title.foreground, bold: true })
+        return
+    }
+    if kind == K_SYS_CONT {
+        v.rich(tui.TextOptions {}) { mut v =>
+            v.span("  ", tui.Style {})
+            v.span(text.clone(), tui.Style { foreground: th.faint.foreground, italic: true })
+        }
+        return
+    }
+    if kind == K_TOOL {
+        let sep = find_dd(text, 0)
+        let nm = if sep > 0 { text[0..sep].clone() } else { text.clone() }
+        let dt = if sep > 0 { text[sep + 2..text.len()].clone() } else { "" }
+        let pad_n = if nm.len() < 7 { 7 - nm.len() } else { 1 }
+        let lb = std.bytes.Bytes.new()
+        lb.push_str(nm.clone())
+        let pi: u64 = 0
+        while pi < pad_n {
+            lb.push_str(" ")
+            pi += 1
+        }
+        let label = lb.to_str() ?? ""
+        v.rich(tui.TextOptions {}) { mut v =>
+            v.span("‣ ", tui.Style { foreground: th.ok.foreground, bold: true })
+            v.span(label.clone(), tui.Style { foreground: th.text.foreground, bold: true })
+            if !dt.is_empty() {
+                v.span(dt.clone(), tui.Style { foreground: th.faint.foreground })
+            }
+        }
+        return
+    }
+    if kind == K_ERROR {
+        v.rich(tui.TextOptions {}) { mut v =>
+            v.span("! ", tui.Style { foreground: th.danger.foreground, bold: true })
+            v.span(text.clone(), tui.Style { foreground: th.danger.foreground })
+        }
+        return
+    }
+    if kind == K_SYS {
+        v.rich(tui.TextOptions {}) { mut v =>
+            v.span("· ", tui.Style { foreground: th.faint.foreground })
+            v.span(text.clone(), tui.Style { foreground: th.faint.foreground, italic: true })
+        }
+        return
+    }
+    if kind == K_CODE {
+        v.rich(tui.TextOptions {}) { mut v =>
+            v.span("│ ", tui.Style { foreground: th.faint.foreground })
+            v.span(text.clone(), tui.Style { foreground: th.quiet.foreground })
+        }
+        return
+    }
+    if kind == K_HEAD {
+        v.text(text.clone(), tui.TextOptions { foreground: th.title.foreground, bold: true })
+        return
+    }
+    if text.starts_with("- ") || text.starts_with("* ") {
+        let rest = text[2..text.len()].clone()
+        let segs = md_segments(rest)
+        v.rich(tui.TextOptions {}) { mut v =>
+            v.span("  • ", tui.Style { foreground: th.accent.foreground, bold: true })
+            render_segs(mut v, th, segs)
+        }
+        return
+    }
+    let ne = numbered_end(text.clone())
+    if ne > 0 {
+        let pre = text[0..ne].clone()
+        let rest2 = text[ne..text.len()].clone()
+        let segs2 = md_segments(rest2)
+        v.rich(tui.TextOptions {}) { mut v =>
+            v.span(pre.clone(), tui.Style { foreground: th.accent.foreground, bold: true })
+            render_segs(mut v, th, segs2)
+        }
+        return
+    }
+    let segs3 = md_segments(text.clone())
+    if segs3.len() == 0 {
+        v.text("")
+        return
+    }
+    v.rich(tui.TextOptions {}) { mut v =>
+        render_segs(mut v, th, segs3)
+    }
+}
+
+fn rule_line(width: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < width {
+        b.push_str("─")
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
 fn draw(mut s: App, mut v: tui.View<Msg>) {
     let cw = v.width().to_u64()
     let ch = v.height().to_u64()
@@ -227,35 +587,72 @@ fn draw(mut s: App, mut v: tui.View<Msg>) {
         }
         s.rebuild()
     }
+    let th = tui.View.theme(v)
     let slines = if s.stream_buf.is_empty() {
         Vec.new<str>()
     } else {
         rin.util.wrap_lines(s.stream_buf, s.width)
     }
     let tlen = s.transcript.len()
-    let total = tlen + slines.len()
-    let view_h: u64 = if s.height > 9 { s.height - 6 } else { 3 }
+    let slen = slines.len()
+    let sep: u64 = if slen > 0 && tlen > 0 { 1 } else { 0 }
+    let total = tlen + sep + slen
+    let view_h: u64 = if s.height > 11 { s.height - 7 } else { 4 }
     let max_scroll = if total > view_h { total - view_h } else { 0 }
     let off = if s.scroll > max_scroll { max_scroll } else { s.scroll }
     let end = total - off
     let start = if end > view_h { end - view_h } else { 0 }
+    let rule = rule_line(s.width + 5)
     v.col(tui.Box { padding: .all(1), height: .Fill }) { mut v =>
-        v.text("Rin ${rin.util.VERSION}  ·  model ${s.agent.model}  ·  session ${s.agent.session.id}", .{ bold: true })
-        v.text("cwd ${s.agent.cwd}", .{ dim: true })
+        v.rich(tui.TextOptions {}) { mut v =>
+            v.span("• ", tui.Style { foreground: th.accent.foreground, bold: true })
+            v.span("Rin", tui.Style { foreground: th.text.foreground, bold: true })
+            v.span(" ${rin.util.VERSION}", tui.Style { foreground: th.faint.foreground })
+            v.span("  ·  ", tui.Style { foreground: th.faint.foreground })
+            v.span(s.agent.model, tui.Style { foreground: th.text.foreground })
+            v.span("  ·  ", tui.Style { foreground: th.faint.foreground })
+            v.span(s.agent.session.id, tui.Style { foreground: th.faint.foreground })
+        }
+        v.rich(tui.TextOptions {}) { mut v =>
+            v.span("  ${s.agent.cwd}", tui.Style { foreground: th.faint.foreground })
+            if s.skills > 0 {
+                v.span("  ·  ", tui.Style { foreground: th.faint.foreground })
+                v.span("${s.skills} skill(s)", tui.Style { foreground: th.faint.foreground })
+            }
+        }
+        v.text(rule, tui.TextOptions { foreground: th.faint.foreground })
         v.col(tui.Box { height: .Fill, clip: true }) { mut v =>
             let i = start
             while i < end {
-                let line = if i < tlen {
-                    s.transcript.get_cloned(i) ?? ""
+                if i < tlen {
+                    let k = s.tkind.get_cloned(i) ?? K_ASSIST
+                    let line = s.transcript.get_cloned(i) ?? ""
+                    paint_row(mut v, th, k, line)
+                } else if i == tlen && sep == 1 {
+                    v.text("")
                 } else {
-                    slines.get_cloned(i - tlen) ?? ""
+                    let j = i - tlen - sep
+                    let line2 = slines.get_cloned(j) ?? ""
+                    paint_row(mut v, th, K_ASSIST, line2)
                 }
-                v.text(line)
                 i += 1
             }
         }
-        tui.text_input(mut v, "prompt", mut s.input, "Ask Rin...", tui.TextInputOptions {})
-        v.text("${s.status}  ·  Enter send · PgUp/PgDn scroll · Ctrl+C quit", .{ dim: true })
+        tui.text_input_themed(mut v, "prompt", mut s.input, "Message Rin…   /help for commands", tui.TextInputOptions { border: .LeftThin, padding: .xy(1, 0), border_color: th.quiet.foreground })
+        let st_col = if s.status == "ready" {
+            th.ok.foreground
+        } else if s.status == "error" || s.status == "turn failed" {
+            th.danger.foreground
+        } else if s.status == "thinking..." || s.status == "streaming..." {
+            th.warn.foreground
+        } else {
+            th.faint.foreground
+        }
+        v.rich(tui.TextOptions {}) { mut v =>
+            v.span(" • ", tui.Style { foreground: st_col, bold: true })
+            v.span(s.status, tui.Style { foreground: st_col })
+            v.span("  ·  Enter send · PgUp/PgDn scroll · Ctrl+C quit", tui.Style { foreground: th.faint.foreground })
+        }
     }
 }
 
@@ -327,7 +724,7 @@ fn on_event(mut s: App, ev: terminal.Event, bytes: [u8]) -> tui.Action needs { s
                 }
                 return .Redraw
             } else if act is .Changed {
-                s.input.sync_scroll((s.width + 6).to_u16(), 1)
+                s.input.sync_scroll((s.width + 3).to_u16(), 1)
                 return .Redraw
             } else if act is .Cancel {
                 s.input.clear()
@@ -391,7 +788,7 @@ pub fn run(mut agent: rin.agent.Agent) -> u8 needs { std.sys.Host, std.os.Libc, 
     }
     let sk = rin.skills.discover(app.agent.cwd, app.agent.home)
     if sk.len() > 0 {
-        app.push_entry("skills detected: ${sk.len()} — type /skills to list")
+        app.skills = sk.len()
     }
     let status = scope {
         let task = fork { worker(move inbox.sink(), waker, req_path, stop_path, curl_tmp, prov) }
