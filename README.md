@@ -63,6 +63,10 @@ rin -c                                 # resume the most recent session (TUI)
 rin --session s-...                    # resume a specific session
 rin sessions                           # list saved sessions
 rin skills                             # list detected skills
+rin auth login                         # save an OpenCode Go API key to ~/.rin/auth.json
+rin auth status                        # show whether a key is configured (masked)
+rin auth logout                        # remove the stored API key
+rin update                             # check GitHub and rebuild/install the latest version
 rin --model kimi-k3.1-pro
 rin --cwd ~/some/repo
 rin --compact-at 8000                  # lower the compaction threshold (tokens)
@@ -75,8 +79,27 @@ rin --help
 Full-screen terminal UI: header (version · model · session), transcript scroll (PgUp/PgDn),
 input box at the bottom, status + hints on the last line. Responses **stream live** while the
 model writes; a background worker task reads the SSE stream and wakes the UI. Enter sends.
-Commands: `/help`, `/exit`, `/quit`, `/model <id>`, `/compact`, `/sessions`, `/new`, `/memory`,
-`/note <text>`. Ctrl+C quits. Typing is blocked with a `busy` status while a turn is running.
+Commands: `/help`, `/login`, `/logout`, `/exit`, `/quit`, `/model <id>`, `/compact`,
+`/sessions`, `/new`, `/memory`, `/note <text>`, `/skills`. Type `/` for the picker. Ctrl+C quits. Typing is blocked with a `busy` status while a turn is running.
+
+### API key & /login (pi-style)
+
+Rin looks for a key in this order: `OPENCODE_GO_API_KEY`, `OPENCODE_API_KEY` (pi-style),
+`RIN_API_KEY`, `~/.rin/auth.json`, then the legacy `~/.atlasr/opencode_go.key`.
+
+Inside the TUI type `/login`: a masked prompt appears (`API key  ••••`), paste the key and press
+Enter. It is saved to `~/.rin/auth.json` (mode 600, shape
+`{"opencode-go":{"type":"api_key","key":"..."}}`); `/logout` removes it. A stored key starting with
+`!` is executed as a shell command when needed, like pi. Without a key the TUI still opens and
+shows a hint, and prompts are refused with a message until you `/login`.
+
+CLI: `rin auth login` (reads one line from stdin), `rin auth status`, `rin auth logout`.
+
+### Slash command picker
+
+Typing `/` opens a command picker above the input. Keep typing to filter, Up/Down to select, Tab
+to complete, Enter to run the selected command (`/model` and `/note` complete with a trailing space
+so you can type the argument), Esc closes the picker.
 
 ### Sessions & memory
 
@@ -123,6 +146,12 @@ Commands: `/help`, `/exit`, `/quit`, `/model <id>`, `/compact`, `/sessions`, `/n
   tool-call/tool-result pairs stay valid. `/compact` runs it manually; the session file is
   rewritten.
 
+### Update
+
+`rin update` fetches the latest version from GitHub (`util/util.blood`); if it is newer than the
+running binary it runs the curl installer in place to rebuild and replace the binary, otherwise it
+prints `rin is already up to date (vX)`.
+
 ## Layout (follows `blood guide style`)
 
 One package `rin`; each component is a folder whose files share `namespace rin.<folder>`, with
@@ -135,6 +164,8 @@ cli/repl.blood                   rin.cli — usage text, plain REPL, env/key/cwd
 tui/app.blood                    rin.tui — App state, draw/update/on_event, SSE worker task
 agent/agent.blood                rin.agent — Agent: loop, system prompt, compaction
 provider/provider.blood          rin.provider — Provider: curl SSE stream, models, non-stream post
+auth/auth.blood                  rin.auth — auth.json key storage, masking, !command keys
+updater/updater.blood            rin.updater — version check and in-place curl installer update
 stream/accum.blood               rin.stream — SSE Accum: deltas + tool_call fragments + usage
 skills/skills.blood              rin.skills — Agent Skills discovery, frontmatter parsing, prompt section
 tokenizer/tokenizer.blood        rin.tokenizer — Tokenizer: heuristic count + calibration

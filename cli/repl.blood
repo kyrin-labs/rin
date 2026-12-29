@@ -14,6 +14,8 @@ USAGE
   rin sessions                 list saved sessions
   rin skills                   list skills found in this repo and user dirs
   rin models                   list models from OpenCode Go (raw JSON)
+  rin auth login|logout|status store/remove/show the OpenCode Go API key (~/.rin/auth.json)
+  rin update                   check GitHub and rebuild/install the latest Rin
   rin --version                print version
 
 OPTIONS
@@ -24,9 +26,14 @@ OPTIONS
   -h, --help                   this help
 
 ENV
-  OPENCODE_GO_API_KEY          API key (required; falls back to ~/.atlasr/opencode_go.key)
+  OPENCODE_GO_API_KEY          API key (also OPENCODE_API_KEY, pi-style, and RIN_API_KEY)
   RIN_MODEL                    default model id
   RIN_COMPACT_AT               compaction threshold (tokens)
+
+API KEY
+  Saved to ~/.rin/auth.json by `rin auth login` or /login inside the TUI (/logout removes it).
+  A stored key starting with ! is executed as a shell command (like pi). Fallback:
+  ~/.atlasr/opencode_go.key
 
 SESSION & MEMORY
   Sessions: ~/.rin/sessions/<id>.jsonl   (resume with -c or --session)
@@ -51,6 +58,8 @@ Commands:
   /memory            show loaded memory (RIN.md files)
   /note <text>       append a note to ./RIN.md
   /skills            list skills detected in this repo and user dirs
+  /login             save an OpenCode Go API key to ~/.rin/auth.json
+  /logout            remove the stored API key
 """
 }
 
@@ -58,8 +67,14 @@ pub fn home_dir() -> str needs { std.sys.Env } {
     std.sys.Env.var("HOME") ?? "."
 }
 
-pub fn api_key(home: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+pub fn api_key(home: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if std.sys.Env.var("OPENCODE_GO_API_KEY") is .Some(k) {
+        let t = k.trim()
+        if !t.is_empty() {
+            return .Some(t.clone())
+        }
+    }
+    if std.sys.Env.var("OPENCODE_API_KEY") is .Some(k) {
         let t = k.trim()
         if !t.is_empty() {
             return .Some(t.clone())
@@ -71,9 +86,52 @@ pub fn api_key(home: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
             return .Some(t.clone())
         }
     }
+    let stored = rin.auth.read_key(home)
+    if !stored.is_empty() {
+        return .Some(stored)
+    }
     let txt = rin.util.read_opt("${home}/.atlasr/opencode_go.key")
     let t = txt.trim()
     if t.is_empty() { .None } else { .Some(t.clone()) }
+}
+
+pub fn run_auth(home: str, sub: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if sub == "login" || sub == "set" {
+        std.sys.Stdio.write_out("Paste your OpenCode Go API key, then press Enter (use /login in the TUI for hidden input): ")?
+        let pending = std.bytes.Bytes.new()
+        let line_opt = read_line(mut pending)
+        let line = line_opt.unwrap_or("")
+        let key = line.trim().clone()
+        if key.is_empty() {
+            std.sys.Stdio.eprintln("rin: no key entered")
+            return 1
+        }
+        if rin.auth.save_key(home, key) {
+            std.sys.Stdio.write_out("saved API key to ${rin.auth.auth_path(home)}\n")?
+            return 0
+        }
+        std.sys.Stdio.eprintln("rin: could not write auth.json")
+        return 1
+    }
+    if sub == "logout" || sub == "remove" {
+        if rin.auth.remove_key(home) {
+            std.sys.Stdio.write_out("removed stored API key from ${rin.auth.auth_path(home)}\n")?
+            return 0
+        }
+        std.sys.Stdio.eprintln("rin: could not update ${rin.auth.auth_path(home)}")
+        return 1
+    }
+    if sub == "status" || sub == "check" {
+        let k = api_key(home)
+        if k is .Some(v) {
+            std.sys.Stdio.write_out("configured: ${rin.auth.mask_key(v)}\n")?
+            return 0
+        }
+        std.sys.Stdio.eprintln("rin: no API key configured (run `rin auth login` or /login in the TUI)")
+        return 1
+    }
+    std.sys.Stdio.eprintln("usage: rin auth login|logout|status")
+    1
 }
 
 pub fn current_dir() -> str needs { std.sys.Process, std.sys.Env } {
@@ -173,6 +231,26 @@ pub fn run_plain_repl(mut a: rin.agent.Agent) -> u8 needs { std.sys.Stdio, std.s
             let sk = rin.skills.discover(a.cwd, a.home)
             std.sys.Stdio.write_out(rin.skills.format_list(sk))?
             std.sys.Stdio.write_out("\n")?
+            continue
+        }
+        if t == "/login" {
+            std.sys.Stdio.write_out("Paste your OpenCode Go API key: ")?
+            let key_opt = read_line(mut pending)
+            let key = key_opt.unwrap_or("").trim().clone()
+            if key.is_empty() {
+                std.sys.Stdio.write_out("login cancelled\n")?
+            } else if rin.auth.save_key(a.home, key.clone()) {
+                a.provider.api_key = key.clone()
+                std.sys.Stdio.write_out("saved API key to ${rin.auth.auth_path(a.home)}\n")?
+            } else {
+                std.sys.Stdio.write_out("could not save API key\n")?
+            }
+            continue
+        }
+        if t == "/logout" {
+            rin.auth.remove_key(a.home)
+            a.provider.api_key = "".clone()
+            std.sys.Stdio.write_out("removed stored API key (environment variables still apply)\n")?
             continue
         }
         if t == "/memory" {

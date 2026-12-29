@@ -24,6 +24,13 @@ pub struct App {
     pub stream_buf: str,
     pub req_path: str,
     pub skills: u64,
+    pub key_path: str,
+    /// 0 = normal input, 1 = masked API-key entry (/login)
+    pub mode: u64,
+    pub login_buf: str,
+    pub sugg: Vec<str>,
+    pub sugg_sel: u64,
+    pub sugg_open: bool,
 }
 
 const K_ASSIST: u8 = 0
@@ -59,11 +66,14 @@ Commands:
   /memory            show loaded memory (RIN.md files)
   /note <text>       append a note to ./RIN.md
   /skills            list skills detected in this repo and user dirs
+  /login             save an OpenCode Go API key to ~/.rin/auth.json
+  /logout            remove the stored API key
+Type / to browse commands (Up/Down select, Tab complete, Enter run).
 Enter sends a request; PgUp / PgDn scroll the transcript; Ctrl+C quits.
 """
 }
 
-pub fn App.new(agent: rin.agent.Agent, req_path: str) -> App {
+pub fn App.new(agent: rin.agent.Agent, req_path: str, key_path: str) -> App {
     App {
         agent: agent.clone(),
         input: tui.TextInputState.single_line(),
@@ -78,6 +88,157 @@ pub fn App.new(agent: rin.agent.Agent, req_path: str) -> App {
         stream_buf: "",
         req_path: req_path.clone(),
         skills: 0,
+        key_path: key_path.clone(),
+        mode: 0,
+        login_buf: "",
+        sugg: Vec.new<str>(),
+        sugg_sel: 0,
+        sugg_open: false,
+    }
+}
+
+pub fn suggest_names() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(move "/help")
+    v.push(move "/login")
+    v.push(move "/logout")
+    v.push(move "/model")
+    v.push(move "/compact")
+    v.push(move "/new")
+    v.push(move "/sessions")
+    v.push(move "/skills")
+    v.push(move "/memory")
+    v.push(move "/note")
+    v.push(move "/exit")
+    v.push(move "/quit")
+    v
+}
+
+pub fn cmd_desc(name: str) -> str {
+    if name == "/help" {
+        "show this help"
+    } else if name == "/login" {
+        "save an OpenCode Go API key to ~/.rin/auth.json"
+    } else if name == "/logout" {
+        "remove the stored API key"
+    } else if name == "/model" {
+        "switch model for the next turns (/model <id>)"
+    } else if name == "/compact" {
+        "summarize older messages now"
+    } else if name == "/new" {
+        "reset the conversation context"
+    } else if name == "/sessions" {
+        "list saved sessions"
+    } else if name == "/skills" {
+        "list skills detected in this repo and user dirs"
+    } else if name == "/memory" {
+        "show loaded memory (RIN.md files)"
+    } else if name == "/note" {
+        "append a note to ./RIN.md (/note <text>)"
+    } else if name == "/exit" || name == "/quit" {
+        "leave Rin"
+    } else {
+        ""
+    }
+}
+
+pub fn suggest_for(prefix: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let names = suggest_names()
+    let i: u64 = 0
+    while i < names.len() {
+        let n = names.get_cloned(i) ?? ""
+        if n.starts_with(prefix.clone()) {
+            out.push(move n)
+        }
+        i += 1
+    }
+    out
+}
+
+fn refresh_sugg(mut s: App) {
+    s.sugg.clear()
+    s.sugg_sel = 0
+    let txt = s.input.text().trim().clone()
+    let ok = s.mode == 0 && txt.starts_with("/") && !txt.contains(" ") && !txt.contains("\n")
+    if ok {
+        let names = suggest_for(txt)
+        let i: u64 = 0
+        while i < names.len() {
+            let n = names.get_cloned(i) ?? ""
+            s.sugg.push(move n)
+            i += 1
+        }
+    }
+    s.sugg_open = s.sugg.len() > 0
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    let pad = if s.len() >= width { 1 } else { width - s.len() }
+    let i: u64 = 0
+    while i < pad {
+        b.push_str(" ")
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+fn mask_buf(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let m = if n > 48 { 48 } else { n }
+    let i: u64 = 0
+    while i < m {
+        b.push_str("•")
+        i += 1
+    }
+    if n > 48 {
+        b.push_str("…")
+    }
+    b.to_str() ?? ""
+}
+
+fn complete_sugg(mut s: App, name: str, run_now: bool) -> i32 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if name == "/model" || name == "/note" {
+        let t2 = "${name} "
+        s.input.set_text(move t2)
+        s.sugg_open = false
+        s.sugg.clear()
+        s.input.sync_scroll((s.width + 3).to_u16(), 1)
+        return 0
+    }
+    if run_now {
+        s.input.clear()
+        s.sugg_open = false
+        s.sugg.clear()
+        let cmd = name.clone()
+        return slash(mut s, cmd)
+    }
+    let t3 = name.clone()
+    s.input.set_text(move t3)
+    s.input.sync_scroll((s.width + 3).to_u16(), 1)
+    refresh_sugg(mut s)
+    0
+}
+
+fn submit_login(mut s: App) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let key = s.login_buf.trim().clone()
+    let was_empty = key.is_empty()
+    s.mode = 0
+    s.login_buf = ""
+    s.status = "ready"
+    if was_empty {
+        s.push_entry("login cancelled — empty key")
+        return
+    }
+    if rin.auth.save_key(s.agent.home, key.clone()) {
+        s.agent.provider.api_key = key.clone()
+        try { std.sys.write_text(s.key_path, key)? } catch { std.sys.IoError { .. } => {} }
+        s.push_entry("logged in — saved API key to ${rin.auth.auth_path(s.agent.home)}")
+    } else {
+        s.push_entry("error: could not write ${rin.auth.auth_path(s.agent.home)}")
+        s.status = "error"
     }
 }
 
@@ -88,7 +249,7 @@ fn kind_of_entry(e: str) -> u8 {
         K_TOOL
     } else if e.starts_with("error: ") {
         K_ERROR
-    } else if e.starts_with("[compacted") || e.starts_with("resumed session") || e.starts_with("skills detected") || e.starts_with("Rin ") || e.starts_with("new conversation") || e.starts_with("nothing to compact") || e.starts_with("model ->") || e.starts_with("noted in") || e.starts_with("could not") {
+    } else if e.starts_with("[compacted") || e.starts_with("resumed session") || e.starts_with("skills detected") || e.starts_with("Rin ") || e.starts_with("new conversation") || e.starts_with("nothing to compact") || e.starts_with("model ->") || e.starts_with("noted in") || e.starts_with("could not") || e.starts_with("logged in") || e.starts_with("logged out") || e.starts_with("No API key") || e.starts_with("login cancelled") {
         K_SYS
     } else {
         K_ASSIST
@@ -231,6 +392,24 @@ fn slash(mut s: App, cmd: str) -> i32 needs { std.sys.Fs, std.sys.Process, std.s
         s.push_entry(help_text())
         return 1
     }
+    if cmd == "/login" {
+        s.mode = 1
+        s.login_buf = ""
+        s.sugg_open = false
+        s.sugg.clear()
+        s.status = "login"
+        return 1
+    }
+    if cmd == "/logout" {
+        let _ = rin.auth.remove_key(s.agent.home)
+        s.agent.provider.api_key = "".clone()
+        try { std.sys.write_text(s.key_path, "")? } catch { std.sys.IoError { .. } => {} }
+        s.sugg_open = false
+        s.sugg.clear()
+        s.push_entry("logged out — removed stored API key from ${rin.auth.auth_path(s.agent.home)}")
+        s.status = "ready"
+        return 1
+    }
     if cmd == "/compact" {
         let n = s.agent.compact()
         if n > 0 {
@@ -312,6 +491,11 @@ fn request_call(mut s: App) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
 }
 
 fn start_turn(mut s: App, prompt: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if s.agent.provider.api_key.trim().is_empty() {
+        s.push_entry("error: no API key configured — type /login to connect OpenCode Go")
+        s.status = "ready"
+        return
+    }
     s.scroll = 0
     s.stream_buf = ""
     s.push_entry("you> ${prompt}")
@@ -597,7 +781,13 @@ fn draw(mut s: App, mut v: tui.View<Msg>) {
     let slen = slines.len()
     let sep: u64 = if slen > 0 && tlen > 0 { 1 } else { 0 }
     let total = tlen + sep + slen
-    let view_h: u64 = if s.height > 11 { s.height - 7 } else { 4 }
+    let sugg_vis: u64 = if s.sugg_open && s.sugg.len() > 0 {
+        let n = s.sugg.len()
+        if n > 6 { 6 } else { n }
+    } else {
+        0
+    }
+    let view_h: u64 = if s.height > 11 + sugg_vis { s.height - 7 - sugg_vis } else { 4 }
     let max_scroll = if total > view_h { total - view_h } else { 0 }
     let off = if s.scroll > max_scroll { max_scroll } else { s.scroll }
     let end = total - off
@@ -638,20 +828,67 @@ fn draw(mut s: App, mut v: tui.View<Msg>) {
                 i += 1
             }
         }
-        tui.text_input_themed(mut v, "prompt", mut s.input, "Message Rin…   /help for commands", tui.TextInputOptions { border: .LeftThin, padding: .xy(1, 0), border_color: th.quiet.foreground })
+        if s.mode == 1 {
+            v.rich(tui.TextOptions {}) { mut v =>
+                v.span("  │ ", tui.Style { foreground: th.quiet.foreground })
+                v.span("API key  ", tui.Style { foreground: th.accent.foreground, bold: true })
+                if s.login_buf.is_empty() {
+                    v.span("paste your OpenCode Go key · Enter save · Esc cancel", tui.Style { foreground: th.faint.foreground })
+                } else {
+                    v.span(mask_buf(s.login_buf.len()), tui.Style { foreground: th.text.foreground })
+                }
+            }
+        } else {
+            if sugg_vis > 0 {
+                let total_s = s.sugg.len()
+                let win_n = if total_s > 6 { 6 } else { total_s }
+                let off_s = if s.sugg_sel >= win_n { s.sugg_sel - win_n + 1 } else { 0 }
+                let k: u64 = 0
+                while k < win_n {
+                    let idx = off_s + k
+                    if idx < total_s {
+                        let nm = s.sugg.get_cloned(idx) ?? ""
+                        let nm_pad = pad_right(nm.clone(), 10)
+                        let desc = cmd_desc(nm.clone())
+                        if idx == s.sugg_sel {
+                            v.rich(tui.TextOptions {}) { mut v =>
+                                v.span("  › ", tui.Style { foreground: th.accent.foreground, bold: true, background: th.selected })
+                                v.span(nm_pad.clone(), tui.Style { foreground: th.text.foreground, bold: true, background: th.selected })
+                                v.span(desc.clone(), tui.Style { foreground: th.quiet.foreground, background: th.selected })
+                            }
+                        } else {
+                            v.rich(tui.TextOptions {}) { mut v =>
+                                v.span("    ", tui.Style {})
+                                v.span(nm_pad.clone(), tui.Style { foreground: th.text.foreground, bold: true })
+                                v.span(desc.clone(), tui.Style { foreground: th.faint.foreground })
+                            }
+                        }
+                    }
+                    k += 1
+                }
+            }
+            tui.text_input_themed(mut v, "prompt", mut s.input, "Message Rin…   / commands · /help", tui.TextInputOptions { border: .LeftThin, padding: .xy(1, 0), border_color: th.quiet.foreground })
+        }
         let st_col = if s.status == "ready" {
             th.ok.foreground
         } else if s.status == "error" || s.status == "turn failed" {
             th.danger.foreground
-        } else if s.status == "thinking..." || s.status == "streaming..." {
+        } else if s.status == "thinking..." || s.status == "streaming..." || s.mode == 1 {
             th.warn.foreground
         } else {
             th.faint.foreground
         }
+        let hint = if s.mode == 1 {
+            "Enter save · Esc cancel"
+        } else if s.sugg_open {
+            "Up/Down select · Tab complete · Enter run · Esc close"
+        } else {
+            "Enter send · PgUp/PgDn scroll · Ctrl+C quit"
+        }
         v.rich(tui.TextOptions {}) { mut v =>
             v.span(" • ", tui.Style { foreground: st_col, bold: true })
             v.span(s.status, tui.Style { foreground: st_col })
-            v.span("  ·  Enter send · PgUp/PgDn scroll · Ctrl+C quit", tui.Style { foreground: th.faint.foreground })
+            v.span("  ·  ${hint}", tui.Style { foreground: th.faint.foreground })
         }
     }
 }
@@ -683,10 +920,62 @@ fn on_event(mut s: App, ev: terminal.Event, bytes: [u8]) -> tui.Action needs { s
         s.rebuild()
         return .Redraw
     }
+    if ev is .Paste { span } {
+        let off = span.off.to_u64()
+        let len = span.len.to_u64()
+        let pb = std.bytes.Bytes.new()
+        let pi: u64 = 0
+        while pi < len && off + pi < bytes.len() {
+            pb.push_byte(bytes[off + pi])
+            pi += 1
+        }
+        let raw = pb.to_str() ?? ""
+        if s.mode == 1 {
+            let clean = raw.replace("\n", "").replace("\r", "").replace("\t", "").replace(" ", "").trim().clone()
+            s.login_buf.push(clean)
+            return .Redraw
+        }
+        if s.phase != 0 {
+            return .None
+        }
+        let pasted = raw.replace("\r", "").replace("\n", " ").clone()
+        let cur = s.input.text()
+        let nxt = "${cur}${pasted}"
+        s.input.set_text(move nxt)
+        s.input.sync_scroll((s.width + 3).to_u16(), 1)
+        refresh_sugg(mut s)
+        return .Redraw
+    }
     if ev is .Key { code, mods, kind, .. } {
         if kind == terminal.KEY_PRESS || kind == terminal.KEY_REPEAT {
             if code == 3 || (code == 99 && (mods & terminal.MOD_CTRL) != 0) {
                 return .Quit
+            }
+            if s.mode == 1 {
+                if code == terminal.KEY_ESCAPE {
+                    s.mode = 0
+                    s.login_buf = ""
+                    s.status = "ready"
+                    return .Redraw
+                }
+                if code == terminal.KEY_ENTER || code == 13 {
+                    submit_login(mut s)
+                    return .Redraw
+                }
+                if code == terminal.KEY_BACKSPACE || code == 127 || code == 8 {
+                    let n = s.login_buf.len()
+                    if n > 0 {
+                        s.login_buf = s.login_buf[0..n - 1].clone()
+                    }
+                    return .Redraw
+                }
+                if code >= 32 && code <= 126 {
+                    let nb = std.bytes.Bytes.new()
+                    nb.push_byte(code.to_u8())
+                    s.login_buf.push(nb.to_str() ?? "")
+                    return .Redraw
+                }
+                return .None
             }
             if code == terminal.KEY_PAGE_UP {
                 s.scroll += 10
@@ -700,6 +989,46 @@ fn on_event(mut s: App, ev: terminal.Event, bytes: [u8]) -> tui.Action needs { s
                 }
                 return .Redraw
             }
+            if s.sugg_open {
+                if code == terminal.KEY_UP {
+                    if s.sugg_sel > 0 {
+                        s.sugg_sel -= 1
+                    } else {
+                        s.sugg_sel = s.sugg.len() - 1
+                    }
+                    return .Redraw
+                }
+                if code == terminal.KEY_DOWN {
+                    s.sugg_sel += 1
+                    if s.sugg_sel >= s.sugg.len() {
+                        s.sugg_sel = 0
+                    }
+                    return .Redraw
+                }
+                if code == terminal.KEY_ESCAPE {
+                    s.sugg_open = false
+                    return .Redraw
+                }
+                if code == terminal.KEY_TAB {
+                    if s.sugg.get_cloned(s.sugg_sel) is .Some(nm) {
+                        let _ = complete_sugg(mut s, nm.clone(), false)
+                    }
+                    return .Redraw
+                }
+                if code == terminal.KEY_ENTER || code == 13 {
+                    if s.phase != 0 {
+                        s.status = "busy — current turn is still running"
+                        return .Redraw
+                    }
+                    if s.sugg.get_cloned(s.sugg_sel) is .Some(nm2) {
+                        let rc = complete_sugg(mut s, nm2.clone(), true)
+                        if rc == 2 {
+                            return .Quit
+                        }
+                    }
+                    return .Redraw
+                }
+            }
             let act = s.input.handle_key(tui.KeyEvent { code: code, mods: mods, kind: kind })
             if act is .Submit {
                 let text = s.input.text()
@@ -712,6 +1041,8 @@ fn on_event(mut s: App, ev: terminal.Event, bytes: [u8]) -> tui.Action needs { s
                     return .Redraw
                 }
                 s.input.clear()
+                s.sugg.clear()
+                s.sugg_open = false
                 if cmd.is_empty() {
                     return .Redraw
                 }
@@ -725,9 +1056,12 @@ fn on_event(mut s: App, ev: terminal.Event, bytes: [u8]) -> tui.Action needs { s
                 return .Redraw
             } else if act is .Changed {
                 s.input.sync_scroll((s.width + 3).to_u16(), 1)
+                refresh_sugg(mut s)
                 return .Redraw
             } else if act is .Cancel {
                 s.input.clear()
+                s.sugg.clear()
+                s.sugg_open = false
                 return .Redraw
             }
         }
@@ -736,7 +1070,7 @@ fn on_event(mut s: App, ev: terminal.Event, bytes: [u8]) -> tui.Action needs { s
     .None
 }
 
-fn worker(move sink: std.sync.Sink<Msg>, waker: terminal.Waker, req_path: str, stop_path: str, tmp_path: str, prov: rin.provider.Provider) needs { std.sys.Fs, std.sys.Process, terminal.TermWakeSys, std.tasks.Tasks } {
+fn worker(move sink: std.sync.Sink<Msg>, waker: terminal.Waker, req_path: str, stop_path: str, tmp_path: str, key_path: str, session_id: str) needs { std.sys.Fs, std.sys.Process, terminal.TermWakeSys, std.tasks.Tasks } {
     loop {
         let stop = try { std.sys.Fs.exists(stop_path)? } catch { std.sys.IoError { .. } => false }
         if stop {
@@ -745,6 +1079,8 @@ fn worker(move sink: std.sync.Sink<Msg>, waker: terminal.Waker, req_path: str, s
         let body = rin.util.read_opt(req_path)
         if !body.is_empty() && body.ends_with("}") {
             try { std.sys.Fs.remove(req_path)? } catch { std.sys.IoError { .. } => {} }
+            let key = rin.util.read_opt(key_path).trim().clone()
+            let prov = rin.provider.Provider.new(key, session_id.clone())
             let oc = prov.stream(body, tmp_path, stop_path, { text => {
                 let _ = sink.try_send(Msg.Delta { text: text.clone() })
                 let _ = waker.wake()
@@ -770,9 +1106,11 @@ pub fn run(mut agent: rin.agent.Agent) -> u8 needs { std.sys.Host, std.os.Libc, 
     let req_path = "$job_dir/req.json"
     let stop_path = "$job_dir/stop"
     let curl_tmp = "$job_dir/curl-req.json"
+    let key_path = "$job_dir/key"
     let _ = try { std.sys.Fs.remove(stop_path)? } catch { std.sys.IoError { .. } => {} }
     let _ = try { std.sys.Fs.remove(req_path)? } catch { std.sys.IoError { .. } => {} }
-    let prov = rin.provider.Provider.new(agent.provider.api_key.clone(), agent.provider.session_id.clone())
+    try { std.sys.write_text(key_path, agent.provider.api_key.clone())? } catch { std.sys.IoError { .. } => {} }
+    let session_id = agent.provider.session_id.clone()
     let config = tui.RunConfig { title: "Rin" }
     let rt = tui.Runtime.new<Msg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
@@ -780,8 +1118,11 @@ pub fn run(mut agent: rin.agent.Agent) -> u8 needs { std.sys.Host, std.os.Libc, 
     let inbox = std.sync.Channel.new<Msg>(0)
     defer std.sync.Channel.release(move inbox)
     let waker = wake.waker()
-    let app = rin.tui.App.new(agent, req_path)
+    let app = rin.tui.App.new(agent, req_path, key_path)
     app.push_entry("Rin ${rin.util.VERSION} — type a request, /help for commands.")
+    if app.agent.provider.api_key.trim().is_empty() {
+        app.push_entry("No API key configured — type /login to connect OpenCode Go.")
+    }
     let n = app.agent.msgs.len()
     if n > 1 {
         app.push_entry("resumed session ${app.agent.session.id} ($n messages)")
@@ -791,7 +1132,7 @@ pub fn run(mut agent: rin.agent.Agent) -> u8 needs { std.sys.Host, std.os.Libc, 
         app.skills = sk.len()
     }
     let status = scope {
-        let task = fork { worker(move inbox.sink(), waker, req_path, stop_path, curl_tmp, prov) }
+        let task = fork { worker(move inbox.sink(), waker, req_path, stop_path, curl_tmp, key_path, session_id) }
         let st = tui.run(
             mut rt, mut app, config, wake, inbox,
             { mut s, mut v => draw(mut s, mut v) },

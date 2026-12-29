@@ -54,6 +54,10 @@ rin -c                                 # เล่น session ล่าสุด
 rin --session s-...                    # เล่น session ที่ระบุ
 rin sessions                           # ดู session ทั้งหมด
 rin skills                             # ดู skills ที่เจอ
+rin auth login                         # บันทึก OpenCode Go API key ลง ~/.rin/auth.json
+rin auth status                        # ดูว่ามี key แล้วหรือยัง (แสดงแบบปิดบางส่วน)
+rin auth logout                        # ลบ key ที่เก็บไว้
+rin update                             # เช็ค GitHub แล้ว build/ติดตั้งเวอร์ชันล่าสุดทับให้
 rin --model kimi-k3.1-pro
 rin --cwd ~/some/repo
 rin --compact-at 8000                  # ลดเกณฑ์ compaction (token)
@@ -65,8 +69,25 @@ rin --help
 
 หน้าจอเต็ม: header (version · model · session), transcript เลื่อนด้วย PgUp/PgDn, input box ล่างสุด,
 status + ปุ่มลัดบรรทัดท้าย · คำตอบ **stream สด** ระหว่างโมเดลเขียน (worker task อ่าน SSE แล้วปลุก UI
-ผ่าน WakeChannel) · Enter ส่ง · คำสั่ง `/help`, `/exit`, `/quit`, `/model <id>`, `/compact`, `/sessions`,
-`/new`, `/memory`, `/note <text>` · Ctrl+C ออก · ระหว่าง turn ทำงานจะขึ้น `busy` ไม่ให้ส่งซ้อน
+ผ่าน WakeChannel) · Enter ส่ง · คำสั่ง `/help`, `/login`, `/logout`, `/exit`, `/quit`, `/model <id>`, `/compact`, `/sessions`,
+`/new`, `/memory`, `/note <text>`, `/skills` · พิมพ์ `/` เพื่อเปิด picker · Ctrl+C ออก · ระหว่าง turn ทำงานจะขึ้น `busy` ไม่ให้ส่งซ้อน
+
+### API key & /login (แบบ pi)
+
+ลำดับการหา key: `OPENCODE_GO_API_KEY`, `OPENCODE_API_KEY` (แบบ pi), `RIN_API_KEY`,
+`~/.rin/auth.json`, แล้ว `~/.atlasr/opencode_go.key` (ของเดิม)
+
+ใน TUI พิมพ์ `/login` จะขึ้นช่องกรอกแบบซ่อน (`API key  ••••`) วาง key แล้ว Enter — บันทึกลง
+`~/.rin/auth.json` (โหมด 600 รูปแบบ `{"opencode-go":{"type":"api_key","key":"..."}}`) และ
+`/logout` ลบออก; key ที่ขึ้นต้นด้วย `!` จะถูกรันเป็น shell command เหมือน pi ถ้ายังไม่มี key
+TUI ยังเปิดได้แต่จะขึ้น hint และไม่ยอมส่ง prompt จนกว่าจะ `/login`
+
+CLI: `rin auth login` (อ่านหนึ่งบรรทัดจาก stdin), `rin auth status`, `rin auth logout`
+
+### Slash command picker
+
+พิมพ์ `/` จะขึ้นรายการคำสั่งเหนือช่องพิมพ์: พิมพ์ต่อเพื่อกรอง, Up/Down เลือก, Tab เติมคำสั่ง,
+Enter รันคำสั่งที่เลือก (`/model`, `/note` จะเติมช่องว่างให้พิมพ์ argument ต่อ), Esc ปิดรายการ
 
 ### Sessions & memory
 
@@ -102,6 +123,11 @@ status + ปุ่มลัดบรรทัดท้าย · คำตอบ 
   จะสรุปข้อความเก่า (ก่อน `role:"user"` ล่าสุด) เป็น `[Earlier conversation summary]` โดยเก็บ turn ปัจจุบันไว้ทั้งก้อน
   `/compact` สั่งเองได้ และ session file ถูกเขียนใหม่
 
+### Update
+
+`rin update` เช็คเวอร์ชันล่าสุดจาก GitHub (`util/util.blood`) ถ้ามีใหม่กว่าจะรัน installer ผ่าน curl
+build และแทน binary เดิมให้; ถ้าเท่ากันจะขึ้น `rin is already up to date (vX)`
+
 ## Layout (ตาม `blood guide style`)
 
 package เดียว `rin`; แต่ละ component เป็น folder ที่ไฟล์ใช้ `namespace rin.<folder>` และมี
@@ -114,6 +140,8 @@ cli/repl.blood                   rin.cli — usage, REPL, helper env/key/cwd
 tui/app.blood                    rin.tui — App state, draw/update/on_event, worker task
 agent/agent.blood                rin.agent — Agent: loop, system prompt, compaction
 provider/provider.blood          rin.provider — Provider: curl SSE stream, models, post
+auth/auth.blood                  rin.auth — เก็บ key ใน auth.json, mask, key แบบ !command
+updater/updater.blood            rin.updater — เช็คเวอร์ชัน + รัน curl installer อัปเดตทับ
 stream/accum.blood               rin.stream — Accum: SSE deltas + tool_call + usage
 skills/skills.blood              rin.skills — ค้นหา Agent Skills, parse frontmatter, prompt section
 tokenizer/tokenizer.blood        rin.tokenizer — Tokenizer: heuristic + calibration

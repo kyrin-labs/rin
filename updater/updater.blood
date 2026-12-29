@@ -1,0 +1,128 @@
+namespace rin.updater
+
+const VERSION_URL: str = "https://raw.githubusercontent.com/kyrin-labs/rin/main/util/util.blood"
+const INSTALL_URL: str = "https://raw.githubusercontent.com/kyrin-labs/rin/main/install.sh"
+
+pub struct Ver {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn lead_num(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && is_digit(s.byte(i)) {
+        i += 1
+    }
+    if i == 0 {
+        return 0
+    }
+    std.num.parse_u64(s[0..i].clone()) ?? 0
+}
+
+pub fn parse_ver(raw: str) -> Ver {
+    let s = raw.trim()
+    let t = if s.starts_with("v") { s[1..s.len()].clone() } else { s.clone() }
+    let parts = t.split(".")
+    Ver {
+        major: lead_num(parts.get_cloned(0) ?? ""),
+        minor: lead_num(parts.get_cloned(1) ?? ""),
+        patch: lead_num(parts.get_cloned(2) ?? ""),
+    }
+}
+
+pub fn cmp_ver(a: Ver, b: Ver) -> i32 {
+    if a.major != b.major {
+        return if a.major > b.major { 1 } else { -1 }
+    }
+    if a.minor != b.minor {
+        return if a.minor > b.minor { 1 } else { -1 }
+    }
+    if a.patch != b.patch {
+        return if a.patch > b.patch { 1 } else { -1 }
+    }
+    0
+}
+
+fn quote_after(line: str, from: u64) -> u64 {
+    let i = from
+    while i < line.len() {
+        if line.byte(i) == 34 {
+            return i
+        }
+        i += 1
+    }
+    999999
+}
+
+pub fn remote_version() -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: ["-fsSL", "--max-time", "20", VERSION_URL],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let out = try { std.sys.run_bytes(cmd, 65536)? } catch { std.sys.IoError { .. } => {
+        return ""
+    } }
+    let txt = std.text.from_utf8(out.stdout) ?? ""
+    let lines = txt.split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let l = lines.get_cloned(i) ?? ""
+        if l.contains("pub const VERSION:") {
+            let q1 = quote_after(l, 0)
+            if q1 < 999999 {
+                let q2 = quote_after(l, q1 + 1)
+                if q2 < 999999 {
+                    return l[q1 + 1..q2].clone()
+                }
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+pub fn run(current: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("rin: checking for updates ...\n")?
+    let remote = remote_version()
+    if remote.is_empty() {
+        std.sys.Stdio.eprintln("rin: could not check for updates (network or GitHub unavailable)")
+        return 1
+    }
+    let cur_v = parse_ver(current)
+    let rem_v = parse_ver(remote)
+    if cmp_ver(rem_v, cur_v) <= 0 {
+        std.sys.Stdio.write_out("rin is already up to date (v$current)\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out("rin: updating v$current -> v$remote\n")?
+    let script = "curl -fsSL $INSTALL_URL | sh"
+    let argv = Vec.new<std.bytes.Bytes>()
+    argv.push(move std.bytes.Bytes.from_vec(std.bytes.of_str("sh")))
+    argv.push(move std.bytes.Bytes.from_vec(std.bytes.of_str("-c")))
+    argv.push(move std.bytes.Bytes.from_vec(std.bytes.of_str(script)))
+    let rc = std.sys.RawCommand { argv: argv, cwd: "" }
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false }
+    let ex = try { std.sys.run_raw_inherit(rc, opts)? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("rin: could not start the installer")
+        return 1
+    } }
+    if ex is .Code { code } {
+        if code == 0 {
+            std.sys.Stdio.write_out("rin: updated to v$remote\n")?
+            return 0
+        }
+        std.sys.Stdio.eprintln("rin: installer exited with status $code")
+        return 1
+    }
+    std.sys.Stdio.eprintln("rin: installer ended abnormally")
+    1
+}

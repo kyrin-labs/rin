@@ -1,0 +1,12 @@
+namespace rin.updater
+
+test "parse_ver and cmp_ver" {
+    let a = rin.updater.parse_ver("v0.7.0")
+    assert a.major == 0
+    assert a.minor == 7
+    assert a.patch == 0
+    let b = rin.updater.parse_ver("0.6.9")
+    assert rin.updater.cmp_ver(a, b) == 1
+    assert rin.updater.cmp_ver(b, a) == -1
+    assert rin.updater.cmp_ver(a, a) == 0
+}

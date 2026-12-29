@@ -1,0 +1,94 @@
+namespace rin.auth
+
+// Stored provider credential in ~/.rin/auth.json (pi-style auth.json).
+// Shape: {"opencode-go": {"type": "api_key", "key": "..."}}
+// A key starting with "!" is executed as a shell command when needed, like pi.
+
+pub fn auth_path(home: str) -> str {
+    "$home/.rin/auth.json"
+}
+
+pub fn save_key(home: str, key: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let dir = "$home/.rin"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+    let body = "{\"opencode-go\":{\"type\":\"api_key\",\"key\":\"${rin.util.json_escape(key.trim().clone())}\"}}\n"
+    let path = auth_path(home)
+    try { std.sys.write_text(path, body)? } catch { std.sys.IoError { .. } => {
+        return false
+    } }
+    let cmd = std.sys.Command {
+        program: "chmod",
+        args: ["600", path],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    try { let _ = std.sys.run_bytes(cmd, 1024)? } catch { std.sys.IoError { .. } => {} }
+    true
+}
+
+pub fn remove_key(home: str) -> bool needs { std.sys.Fs } {
+    let path = auth_path(home)
+    try { std.sys.write_text(path, "{}\n")? } catch { std.sys.IoError { .. } => {
+        return false
+    } }
+    true
+}
+
+fn run_key_command(command: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.shell_command(command)
+    let out = try { std.sys.run_bytes(cmd, 8192)? } catch { std.sys.IoError { .. } => {
+        return ""
+    } }
+    let s = std.text.from_utf8(out.stdout) ?? ""
+    s.trim().clone()
+}
+
+/// Read a stored key from ~/.rin/auth.json. Resolves "!command" keys and ignores empty ones.
+pub fn read_key(home: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let txt = rin.util.read_opt(auth_path(home))
+    if txt.trim().is_empty() {
+        return ""
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(txt))
+    let node_opt = rin.util.opt_field(c, "opencode-go")
+    if node_opt is .None {
+        let alt = rin.util.opt_field(c, "opencode")
+        if alt is .None {
+            return ""
+        }
+    }
+    let node = if node_opt is .Some(n) {
+        n
+    } else {
+        let alt2 = rin.util.opt_field(c, "opencode")
+        if alt2 is .Some(a) {
+            a
+        } else {
+            return ""
+        }
+    }
+    let k = rin.util.str_field(node, "key").trim().clone()
+    if k.is_empty() {
+        return ""
+    }
+    if k.starts_with("!") {
+        return run_key_command(k[1..k.len()].clone())
+    }
+    k.clone()
+}
+
+/// Show only the prefix and last 4 characters of a key for status output.
+pub fn mask_key(key: str) -> str {
+    let k = key.trim()
+    if k.is_empty() {
+        return "(none)"
+    }
+    if k.len() <= 8 {
+        return "****"
+    }
+    let head = k[0..4].clone()
+    let tail = k[k.len() - 4..k.len()].clone()
+    "$head...$tail"
+}

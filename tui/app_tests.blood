@@ -3,7 +3,7 @@ namespace rin.tui
 test "draw shows header, entries and streamed buffer" {
     let s = rin.session.Session.of("/tmp", "t")
     let a = rin.agent.Agent.new("/work", "/home/u", "m", "k", s, 3, 100)
-    let app = rin.tui.App.new(a, "/tmp/req.json")
+    let app = rin.tui.App.new(a, "/tmp/req.json", "/tmp/key")
     app.push_entry("hello tui")
     app.stream_buf = "streamed words"
     let ta = tui.TestApp.new<Msg>(80, 20)
@@ -12,4 +12,16 @@ test "draw shows header, entries and streamed buffer" {
     assert ta.contains("streamed words")
     assert ta.contains("Rin")
     assert ta.contains(rin.util.VERSION)
+}
+
+test "suggest_for filters slash commands" {
+    let all = rin.tui.suggest_for("/")
+    assert all.len() >= 10
+    let lo = rin.tui.suggest_for("/lo")
+    assert lo.len() == 2
+    let he = rin.tui.suggest_for("/he")
+    assert he.len() == 1
+    if he.get_cloned(0) is .Some(x) {
+        assert x == "/help"
+    }
 }

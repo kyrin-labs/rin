@@ -28,6 +28,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             mut_mode = "sessions"
         } else if a == "skills" && positional.is_empty() && mut_prompt.is_empty() && mut_mode == "run" {
             mut_mode = "skills"
+        } else if a == "auth" && positional.is_empty() && mut_prompt.is_empty() && mut_mode == "run" {
+            mut_mode = "auth"
+        } else if a == "update" && positional.is_empty() && mut_prompt.is_empty() && mut_mode == "run" {
+            mut_mode = "update"
         } else if a == "-m" || a == "--model" {
             i += 1
             mut_model = args.get_cloned(i) ?? mut_model
@@ -52,7 +56,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         } else if a == "-p" {
             i += 1
             mut_prompt = args.get_cloned(i) ?? ""
-        } else if mut_prompt.is_empty() && positional.is_empty() {
+        } else if mut_prompt.is_empty() && positional.is_empty() && mut_mode == "run" {
             mut_prompt = a
         } else {
             positional.push(move a)
@@ -94,12 +98,22 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         std.sys.Stdio.write_out("\n")?
         return 0
     }
+    if mut_mode == "auth" {
+        let sub = positional.get_cloned(0) ?? "status"
+        return rin.cli.run_auth(home, sub)?
+    }
+    if mut_mode == "update" {
+        return rin.updater.run(rin.util.VERSION)?
+    }
     let key_opt = rin.cli.api_key(home)
-    if key_opt is .None {
-        std.sys.Stdio.eprintln("rin: OPENCODE_GO_API_KEY is not set (or ~/.atlasr/opencode_go.key missing)")
+    let key = key_opt.unwrap_or("")
+    let needs_key = mut_mode == "models" || !mut_prompt.trim().is_empty() || mut_plain
+    if key.is_empty() && needs_key {
+        std.sys.Stdio.eprintln("rin: no API key configured.")
+        std.sys.Stdio.eprintln("  inside the TUI: type /login")
+        std.sys.Stdio.eprintln("  from the shell: rin auth login   (or set OPENCODE_GO_API_KEY / OPENCODE_API_KEY)")
         return 1
     }
-    let key = key_opt.unwrap_or("")
     if mut_mode == "models" {
         let p = rin.provider.Provider.new(key, "models")
         let raw = p.models_json()
