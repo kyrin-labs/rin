@@ -54,7 +54,6 @@ Commands:
   /model <id>        switch model for the next turns
   /compact           summarize older messages now
   /sessions          list saved sessions
-  /new               reset the conversation context
   /clear             clear the screen and reset the conversation context
   /memory            show loaded memory (RIN.md files)
   /note <text>       append a note to ./RIN.md
@@ -210,11 +209,6 @@ pub fn run_plain_repl(mut a: rin.agent.Agent) -> u8 needs { std.sys.Stdio, std.s
             } else {
                 std.sys.Stdio.write_out("nothing to compact\n")?
             }
-            continue
-        }
-        if t == "/new" {
-            a.reset()
-            std.sys.Stdio.write_out("new conversation context started\n")?
             continue
         }
         if t == "/sessions" {

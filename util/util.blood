@@ -1,6 +1,6 @@
 namespace rin.util
 
-pub const VERSION: str = "0.7.2"
+pub const VERSION: str = "0.7.3"
 pub const BASE_URL: str = "https://opencode.ai/inference/go"
 pub const CHAT_URL: str = "https://opencode.ai/inference/go/v1/chat/completions"
 pub const MODELS_URL: str = "https://opencode.ai/inference/go/v1/models"

@@ -65,7 +65,6 @@ Commands:
   /model <id>        switch model for the next turns
   /compact           summarize older messages now
   /sessions          list saved sessions
-  /new               reset the conversation context
   /clear             clear the screen and reset the conversation context
   /memory            show loaded memory (RIN.md files)
   /note <text>       append a note to ./RIN.md
@@ -111,7 +110,6 @@ pub fn suggest_names() -> Vec<str> {
     v.push(move "/logout")
     v.push(move "/model")
     v.push(move "/compact")
-    v.push(move "/new")
     v.push(move "/clear")
     v.push(move "/sessions")
     v.push(move "/skills")
@@ -133,8 +131,6 @@ pub fn cmd_desc(name: str) -> str {
         "switch model for the next turns (/model <id>)"
     } else if name == "/compact" {
         "summarize older messages now"
-    } else if name == "/new" {
-        "reset the conversation context"
     } else if name == "/clear" {
         "clear the screen and reset the conversation context"
     } else if name == "/sessions" {
@@ -428,11 +424,6 @@ fn slash(mut s: App, cmd: str) -> i32 needs { std.sys.Fs, std.sys.Process, std.s
         } else {
             s.push_entry("nothing to compact")
         }
-        return 1
-    }
-    if cmd == "/new" {
-        s.agent.reset()
-        s.push_entry("new conversation context started")
         return 1
     }
     if cmd == "/clear" {

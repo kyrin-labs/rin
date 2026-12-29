@@ -70,7 +70,7 @@ rin --help
 หน้าจอเต็ม: header (version · model · session), transcript เลื่อนด้วย PgUp/PgDn, input box ล่างสุด,
 status + ปุ่มลัดบรรทัดท้าย · คำตอบ **stream สด** ระหว่างโมเดลเขียน (worker task อ่าน SSE แล้วปลุก UI
 ผ่าน WakeChannel) · Enter ส่ง · คำสั่ง `/help`, `/login`, `/logout`, `/exit`, `/quit`, `/model <id>`, `/compact`, `/sessions`,
-`/new`, `/clear`, `/memory`, `/note <text>`, `/skills` · พิมพ์ `/` เพื่อเปิด picker · เมาส์ wheel เลื่อนดูข้อความได้ (PgUp/PgDn ก็ได้) · Ctrl+C ออก · ระหว่าง turn ทำงานจะขึ้น `busy` ไม่ให้ส่งซ้อน
+`/clear`, `/memory`, `/note <text>`, `/skills` · พิมพ์ `/` เพื่อเปิด picker · เมาส์ wheel เลื่อนดูข้อความได้ (PgUp/PgDn ก็ได้) · Ctrl+C ออก · ระหว่าง turn ทำงานจะขึ้น `busy` ไม่ให้ส่งซ้อน
 
 ### API key & /login (แบบ pi)
 

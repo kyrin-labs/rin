@@ -1,6 +1,6 @@
 Package {
     name: "rin"
-    version: "0.7.2"
+    version: "0.7.3"
     entry: "rin.main"
     ffi: Ffi {}
     deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }]
