@@ -89,3 +89,32 @@ test "discover scans project and user roots with precedence" {
         }
     }
 }
+
+test "home is never a project ancestor" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u/.agents/skills/leak")?
+        std.sys.write_text("/home/u/.agents/skills/leak/SKILL.md", "---\ndescription: Leaked from home\n---\nbody")?
+        std.sys.Fs.make_dir_all("/home/u/proj/.agents/skills/local")?
+        std.sys.write_text("/home/u/proj/.agents/skills/local/SKILL.md", "---\ndescription: Local skill\n---\nbody")?
+        let list = rin.skills.discover("/home/u/proj", "/home/u")
+        assert list.len() == 1
+        if list.get_cloned(0) is .Some(s) {
+            assert s.name == "local"
+        }
+    }
+}
+
+test "project scan stops at git repo root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/.agents/skills/outside")?
+        std.sys.write_text("/work/.agents/skills/outside/SKILL.md", "---\ndescription: Outside repo\n---\nbody")?
+        std.sys.Fs.make_dir_all("/work/mono/.git")?
+        std.sys.Fs.make_dir_all("/work/mono/.agents/skills/inside")?
+        std.sys.write_text("/work/mono/.agents/skills/inside/SKILL.md", "---\ndescription: Inside repo\n---\nbody")?
+        let list = rin.skills.discover("/work/mono/sub", "/home/u")
+        assert list.len() == 1
+        if list.get_cloned(0) is .Some(s) {
+            assert s.name == "inside"
+        }
+    }
+}

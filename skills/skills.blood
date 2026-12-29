@@ -223,13 +223,27 @@ pub fn discover(cwd: str, home: str) -> Vec<Skill> needs { std.sys.Fs } {
     let out = Vec.new<Skill>()
     let seen = Vec.new<str>()
     let mut_dir = if cwd.is_empty() { ".".clone() } else { cwd.trim().clone() }
+    let home_cmp = if home.len() > 1 && home.ends_with("/") {
+        home[0..home.len() - 1].clone()
+    } else {
+        home.trim().clone()
+    }
     let lvl: u64 = 0
     while lvl < 16 {
+        // Never walk into $HOME (or above): ~/.agents, ~/.claude etc. are not project roots.
+        if mut_dir.is_empty() || mut_dir == "/" || mut_dir == home_cmp {
+            break
+        }
         scan_root(mut out, mut seen, "$mut_dir/.agents/skills", "project")
         scan_root(mut out, mut seen, "$mut_dir/.rin/skills", "project")
         scan_root(mut out, mut seen, "$mut_dir/.claude/skills", "project")
         scan_root(mut out, mut seen, "$mut_dir/.pi/skills", "project")
-        if mut_dir == "/" || mut_dir == "." || mut_dir.is_empty() {
+        if mut_dir == "." {
+            break
+        }
+        // Stop at the enclosing git repository root.
+        let is_git = try { std.sys.Fs.exists("$mut_dir/.git")? } catch { std.sys.IoError { .. } => false }
+        if is_git {
             break
         }
         let up = parent_dir(mut_dir.clone())

@@ -22,6 +22,9 @@ pub struct App {
     /// 0 = idle, 1 = waiting for the model (a job file is in flight)
     pub phase: u64,
     pub stream_buf: str,
+    pub slines: Vec<str>,
+    pub stream_dirty: bool,
+    pub last_stream_redraw: u64,
     pub req_path: str,
     pub skills: u64,
     pub key_path: str,
@@ -63,13 +66,14 @@ Commands:
   /compact           summarize older messages now
   /sessions          list saved sessions
   /new               reset the conversation context
+  /clear             clear the screen and reset the conversation context
   /memory            show loaded memory (RIN.md files)
   /note <text>       append a note to ./RIN.md
   /skills            list skills detected in this repo and user dirs
   /login             save an OpenCode Go API key to ~/.rin/auth.json
   /logout            remove the stored API key
 Type / to browse commands (Up/Down select, Tab complete, Enter run).
-Enter sends a request; PgUp / PgDn scroll the transcript; Ctrl+C quits.
+Enter sends a request; mouse wheel or PgUp / PgDn scrolls the transcript; Ctrl+C quits.
 """
 }
 
@@ -86,6 +90,9 @@ pub fn App.new(agent: rin.agent.Agent, req_path: str, key_path: str) -> App {
         height: 24,
         phase: 0,
         stream_buf: "",
+        slines: Vec.new<str>(),
+        stream_dirty: false,
+        last_stream_redraw: 0,
         req_path: req_path.clone(),
         skills: 0,
         key_path: key_path.clone(),
@@ -105,6 +112,7 @@ pub fn suggest_names() -> Vec<str> {
     v.push(move "/model")
     v.push(move "/compact")
     v.push(move "/new")
+    v.push(move "/clear")
     v.push(move "/sessions")
     v.push(move "/skills")
     v.push(move "/memory")
@@ -127,6 +135,8 @@ pub fn cmd_desc(name: str) -> str {
         "summarize older messages now"
     } else if name == "/new" {
         "reset the conversation context"
+    } else if name == "/clear" {
+        "clear the screen and reset the conversation context"
     } else if name == "/sessions" {
         "list saved sessions"
     } else if name == "/skills" {
@@ -346,6 +356,7 @@ pub fn App.rebuild(mut s: App) {
         }
         i += 1
     }
+    s.stream_dirty = true
 }
 
 pub fn App.push_entry(mut s: App, text: str) {
@@ -424,6 +435,19 @@ fn slash(mut s: App, cmd: str) -> i32 needs { std.sys.Fs, std.sys.Process, std.s
         s.push_entry("new conversation context started")
         return 1
     }
+    if cmd == "/clear" {
+        s.entries.clear()
+        s.transcript.clear()
+        s.tkind.clear()
+        s.stream_buf = ""
+        s.slines.clear()
+        s.stream_dirty = false
+        s.scroll = 0
+        s.agent.reset()
+        s.push_entry("Rin ${rin.util.VERSION} — cleared. Type a request, /help for commands.")
+        s.status = "ready"
+        return 1
+    }
     if cmd == "/sessions" {
         let ids = rin.session.ids(s.agent.home)
         if ids.len() == 0 {
@@ -491,6 +515,7 @@ fn request_call(mut s: App) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
 }
 
 fn start_turn(mut s: App, prompt: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    s.last_stream_redraw = 0
     if s.agent.provider.api_key.trim().is_empty() {
         s.push_entry("error: no API key configured — type /login to connect OpenCode Go")
         s.status = "ready"
@@ -498,6 +523,7 @@ fn start_turn(mut s: App, prompt: str) needs { std.sys.Fs, std.sys.Process, std.
     }
     s.scroll = 0
     s.stream_buf = ""
+    s.stream_dirty = true
     s.push_entry("you> ${prompt}")
     s.agent.append_user(prompt)
     request_call(mut s)
@@ -507,6 +533,7 @@ fn handle_done(mut s: App, raw: str, error: str, prompt_tokens: u64) needs { std
     s.phase = 0
     if !error.is_empty() {
         s.stream_buf = ""
+        s.stream_dirty = true
         s.push_entry("error: ${error}")
         s.status = "error"
         return
@@ -516,6 +543,7 @@ fn handle_done(mut s: App, raw: str, error: str, prompt_tokens: u64) needs { std
         let txt = s.stream_buf.clone()
         s.push_entry(txt)
         s.stream_buf = ""
+        s.stream_dirty = true
     }
     let out = Vec.new<str>()
     let code = s.agent.consume_raw(raw, mut out)
@@ -772,11 +800,17 @@ fn draw(mut s: App, mut v: tui.View<Msg>) {
         s.rebuild()
     }
     let th = tui.View.theme(v)
-    let slines = if s.stream_buf.is_empty() {
-        Vec.new<str>()
-    } else {
-        rin.util.wrap_lines(s.stream_buf, s.width)
+    if s.stream_dirty {
+        s.slines.clear()
+        if !s.stream_buf.is_empty() {
+            let wrapped = rin.util.wrap_lines(s.stream_buf, s.width)
+            for wl in wrapped {
+                s.slines.push(wl.clone())
+            }
+        }
+        s.stream_dirty = false
     }
+    let slines = s.slines.clone()
     let tlen = s.transcript.len()
     let slen = slines.len()
     let sep: u64 = if slen > 0 && tlen > 0 { 1 } else { 0 }
@@ -883,7 +917,7 @@ fn draw(mut s: App, mut v: tui.View<Msg>) {
         } else if s.sugg_open {
             "Up/Down select · Tab complete · Enter run · Esc close"
         } else {
-            "Enter send · PgUp/PgDn scroll · Ctrl+C quit"
+            "Enter send · wheel/PgUp/PgDn scroll · Ctrl+C quit"
         }
         v.rich(tui.TextOptions {}) { mut v =>
             v.span(" • ", tui.Style { foreground: st_col, bold: true })
@@ -893,14 +927,21 @@ fn draw(mut s: App, mut v: tui.View<Msg>) {
     }
 }
 
-fn update(mut s: App, msg: Msg) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn update(mut s: App, msg: Msg) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if msg is .Ping {
         return .None
     }
     if msg is .Delta { text } {
         s.stream_buf.push(text.clone())
+        s.stream_dirty = true
         s.status = "streaming..."
-        return .Redraw
+        // Coalesce SSE chunks: cap streaming redraws at ~25 fps so typing stays responsive.
+        let now = std.sys.Clock.now()
+        if now >= s.last_stream_redraw + 40_000_000 {
+            s.last_stream_redraw = now
+            return .Redraw
+        }
+        return .None
     }
     if msg is .Done { raw, error, prompt_tokens } {
         handle_done(mut s, raw, error, prompt_tokens)
@@ -919,6 +960,21 @@ fn on_event(mut s: App, ev: terminal.Event, bytes: [u8]) -> tui.Action needs { s
         }
         s.rebuild()
         return .Redraw
+    }
+    if ev is .Mouse { kind, .. } {
+        if kind == terminal.MOUSE_SCROLL_UP {
+            s.scroll += 4
+            return .Redraw
+        }
+        if kind == terminal.MOUSE_SCROLL_DOWN {
+            if s.scroll >= 4 {
+                s.scroll -= 4
+            } else {
+                s.scroll = 0
+            }
+            return .Redraw
+        }
+        return .None
     }
     if ev is .Paste { span } {
         let off = span.off.to_u64()

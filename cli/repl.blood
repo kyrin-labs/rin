@@ -55,6 +55,7 @@ Commands:
   /compact           summarize older messages now
   /sessions          list saved sessions
   /new               reset the conversation context
+  /clear             clear the screen and reset the conversation context
   /memory            show loaded memory (RIN.md files)
   /note <text>       append a note to ./RIN.md
   /skills            list skills detected in this repo and user dirs
@@ -251,6 +252,11 @@ pub fn run_plain_repl(mut a: rin.agent.Agent) -> u8 needs { std.sys.Stdio, std.s
             rin.auth.remove_key(a.home)
             a.provider.api_key = "".clone()
             std.sys.Stdio.write_out("removed stored API key (environment variables still apply)\n")?
+            continue
+        }
+        if t == "/clear" {
+            a.reset()
+            std.sys.Stdio.write_out("cleared\n")?
             continue
         }
         if t == "/memory" {

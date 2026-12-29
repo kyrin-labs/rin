@@ -80,7 +80,8 @@ Full-screen terminal UI: header (version · model · session), transcript scroll
 input box at the bottom, status + hints on the last line. Responses **stream live** while the
 model writes; a background worker task reads the SSE stream and wakes the UI. Enter sends.
 Commands: `/help`, `/login`, `/logout`, `/exit`, `/quit`, `/model <id>`, `/compact`,
-`/sessions`, `/new`, `/memory`, `/note <text>`, `/skills`. Type `/` for the picker. Ctrl+C quits. Typing is blocked with a `busy` status while a turn is running.
+`/sessions`, `/new`, `/memory`, `/note <text>`, `/skills`, `/clear`. Type `/` for the picker. Ctrl+C quits. The mouse wheel
+scrolls the transcript too (PgUp/PgDn also work). Typing is blocked with a `busy` status while a turn is running.
 
 ### API key & /login (pi-style)
 
